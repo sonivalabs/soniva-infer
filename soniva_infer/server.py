@@ -26,6 +26,10 @@ Design (v0.2):
   ``reasoning_content`` delta (``reasoning.py``), so a thinking-on client that
   re-sends both fields reproduces the generated prefix and keeps the session
   cache instead of cold-prefilling every turn;
+* when the request carries ``tools`` (and ``tool_choice`` is not ``"none"``), the
+  model's XML ``<tool_call>`` blocks are parsed into OpenAI ``tool_calls``
+  (``toolcall.py``) in both the JSON body and the SSE deltas, with
+  ``finish_reason: "tool_calls"``;
 * SIGTERM drains: in-flight requests are cancelled, the engine thread is joined,
   and only then does the process exit — so a restart never inherits a working set
   still held by a dying prefill.
@@ -55,6 +59,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from .binding import EngineError, SonivaEngine, load_sampling
 from .reasoning import ThinkSplitter, prompt_opens_think
 from .tokenizer import SonivaTokenizer
+from .toolcall import (
+    ToolCallStreamParser,
+    build_parameter_schemas,
+    normalize_tool_arguments,
+    wants_tool_parsing,
+)
 
 log = logging.getLogger("soniva.server")
 
@@ -230,6 +240,7 @@ class ChatCompletionRequest(BaseModel):
     enable_thinking: Optional[bool] = None
     chat_template_kwargs: Optional[dict] = None
     tools: Optional[list] = None
+    tool_choice: Optional[Any] = None
     soniva: Optional[dict] = None
     user: Optional[str] = None
 
@@ -475,6 +486,8 @@ class GenerationStream:
         session_key: str = "anon",
         split_reasoning: bool = True,
         start_in_think: bool = False,
+        tool_calls: bool = False,
+        tool_schemas: Optional[dict] = None,
     ) -> None:
         self.request = request
         self.prompt_ids = prompt_ids
@@ -496,6 +509,13 @@ class GenerationStream:
         self._splitter = (
             ThinkSplitter(start_in_think=start_in_think) if split_reasoning else None
         )
+        # Qwen emits XML <tool_call> blocks; the parser turns them into OpenAI
+        # tool_calls deltas. Off unless the request carries `tools` (or opts in
+        # via soniva.parse_tool_calls), so plain chat is untouched.
+        self._tools = (
+            ToolCallStreamParser(tool_schemas) if tool_calls else None
+        )
+        self.tool_calls: list[dict] = []
         self.stop_hit = False
         self.rid = f"{'chatcmpl' if kind == 'chat' else 'cmpl'}-{uuid.uuid4().hex[:24]}"
         self.t_request = time.perf_counter()
@@ -652,9 +672,10 @@ class GenerationStream:
                             yield kind, piece
                 if res is not None and not cancelled:
                     out = take(detok.flush(), final=True)
-                    if out:
-                        for kind, piece in self._route(out, final=True):
-                            yield kind, piece
+                    # Always route the final flush: the tool-call parser may hold
+                    # state even when the detokenizer had nothing buffered.
+                    for kind, piece in self._route(out, final=True):
+                        yield kind, piece
         except asyncio.CancelledError:
             cancelled = True
             cancel.set()
@@ -676,26 +697,39 @@ class GenerationStream:
             self._finish(res, cancelled)
             STATE.active_keys.discard(self.session_key)
 
-    def _route(self, text: str, final: bool = False) -> list[tuple[str, str]]:
-        """Split ``text`` into typed deltas and accumulate the two streams."""
+    def _route(self, text: str, final: bool = False) -> list[tuple[str, Any]]:
+        """Split ``text`` into typed deltas and accumulate the two streams.
+
+        Kinds: ``reasoning`` (``<think>`` block), ``content`` (visible answer),
+        ``tool_call`` (an OpenAI tool-call delta dict) when the request carries
+        ``tools``.
+        """
         self.text += text
         if self._splitter is None:
-            if not text:
-                return []
-            self.content += text
-            return [("content", text)]
-        reasoning, content = self._splitter.push(text)
-        if final:
-            fr, fc = self._splitter.flush()
-            reasoning += fr
-            content += fc
-        out: list[tuple[str, str]] = []
+            reasoning, content = "", text
+        else:
+            reasoning, content = self._splitter.push(text)
+            if final:
+                fr, fc = self._splitter.flush()
+                reasoning += fr
+                content += fc
+        out: list[tuple[str, Any]] = []
         if reasoning:
             self.reasoning += reasoning
             out.append(("reasoning", reasoning))
-        if content:
-            self.content += content
-            out.append(("content", content))
+        if self._tools is None:
+            if content:
+                self.content += content
+                out.append(("content", content))
+            return out
+        events = self._tools.push(content)
+        if final:
+            events += self._tools.flush()
+            self.tool_calls = self._tools.calls
+        for kind, payload in events:
+            if kind == "content":
+                self.content += payload
+            out.append((kind, payload))
         return out
 
     def _finish(self, res, cancelled: bool) -> None:
@@ -715,6 +749,10 @@ class GenerationStream:
             finish = "length"
         else:
             finish = "stop"
+        # A parsed tool call is the terminal reason an OpenAI client dispatches
+        # on; keep cancelled/error as they are.
+        if self.tool_calls and finish in ("stop", "length"):
+            finish = "tool_calls"
         engine_error = (
             _sanitize_engine_error(res.error if res is not None else None)
             if failed
@@ -899,7 +937,7 @@ async def lifespan(app: FastAPI):
         log.info("engine closed in %.1fs", time.perf_counter() - t0)
 
 
-app = FastAPI(title="soniva-infer", version="0.2.2", lifespan=lifespan)
+app = FastAPI(title="soniva-infer", version="0.2.3", lifespan=lifespan)
 
 
 @app.exception_handler(EngineFailure)
@@ -980,6 +1018,7 @@ async def health() -> dict:
         "draining": STATE.stopping,
         "auth_required": API_KEY is not None,
         "debug": DEBUG,
+        "tool_calls": True,
     }
 
 
@@ -1053,9 +1092,20 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
     split_reasoning = DEFAULT_SPLIT_REASONING
     if body.soniva is not None and body.soniva.get("split_reasoning") is not None:
         split_reasoning = bool(body.soniva["split_reasoning"])
+    # Qwen emits XML <tool_call> blocks when the template carries tool defs.
+    # Parse them into OpenAI tool_calls only when the request asked for tools
+    # (or opted in explicitly), so plain chat is byte-identical to before.
+    parse_tools = wants_tool_parsing(
+        body.tools,
+        body.tool_choice,
+        (body.soniva or {}).get("parse_tool_calls"),
+    )
+    messages = normalize_tool_arguments(
+        [m.model_dump(exclude_none=True) for m in body.messages]
+    )
     try:
         text = _tok().render_chat(
-            [m.model_dump(exclude_none=True) for m in body.messages],
+            messages,
             tools=body.tools,
             add_generation_prompt=True,
             enable_thinking=enable_thinking,
@@ -1089,6 +1139,8 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         session_key=_user_key(request, body),
         split_reasoning=split_reasoning,
         start_in_think=start_in_think,
+        tool_calls=parse_tools,
+        tool_schemas=build_parameter_schemas(body.tools) if parse_tools else None,
     )
 
     if not body.stream:
@@ -1097,9 +1149,16 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         meta = gen.meta or {}
         if meta.get("finish_reason") == "error":
             raise EngineFailure(meta)
-        message = {"role": "assistant", "content": gen.content}
+        # OpenAI sets content to null when the turn is calls only; an empty
+        # string would make clients treat the message as text.
+        content = gen.content
+        if gen.tool_calls and not content:
+            content = None
+        message = {"role": "assistant", "content": content}
         if gen.reasoning:
             message["reasoning_content"] = gen.reasoning
+        if gen.tool_calls:
+            message["tool_calls"] = gen.tool_calls
         choice = {
             "index": 0,
             "message": message,
@@ -1130,6 +1189,8 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         async for kind, delta in _replay(first, agen):
             if kind == "reasoning":
                 yield _sse(_chunk(rid, created, model, {"reasoning_content": delta}))
+            elif kind == "tool_call":
+                yield _sse(_chunk(rid, created, model, {"tool_calls": [delta]}))
             else:
                 yield _sse(_chunk(rid, created, model, {"content": delta}))
         meta = gen.meta or {}

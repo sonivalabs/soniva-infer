@@ -1,4 +1,4 @@
-# soniva-infer v0.2.2
+# soniva-infer v0.2.3
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
@@ -10,6 +10,39 @@ v0.2.2 fixes the greedy token-id defect found in 0.2.1: every cross-rank argmax 
 now adds the vocab-shard offset `rank × VOCAB_L`, so greedy decode emits correct global
 token ids and reaches EOS. Everything here is measured on a real 4× R9700 node; numbers
 carry the experiment ledger they came from, and anything not yet verified is labelled.
+
+### What changed in 0.2.3
+
+- **Qwen XML tool calls are parsed into OpenAI `tool_calls`**, in both the JSON body
+  and the SSE delta stream, with `finish_reason: "tool_calls"`. Qwen3.8's template
+  tells the model to emit `<tool_call><function=NAME><parameter=KEY>value</parameter>
+  </function></tool_call>`; `soniva_infer/toolcall.py` turns that into
+  `{"id", "type", "function": {"name", "arguments"}}` with `arguments` as a JSON
+  string, which is the wire shape OpenAI clients (and the Qwen template itself, see
+  *Tool calls*) expect. **Python only — `libsoniva_infer.so` and the engine source
+  are untouched.**
+- Parsing is on when the request carries `tools` and `tool_choice` is not `"none"`;
+  `soniva.parse_tool_calls: true|false` overrides it for clients that put the tool
+  definitions in the prompt instead. Without `tools` the response is byte-identical
+  to 0.2.2.
+- Streaming and non-streaming run the **same parser**, so a char-by-char feed and a
+  whole-generation parse produce identical content and identical calls (fuzz-tested
+  over 300 adversarial marker permutations, plus explicit mid-tag splits). A call's
+  deltas are emitted together when `</function>` closes it — a call truncated by a
+  length stop is returned as content, never as a partial `tool_calls` entry with
+  unparseable arguments.
+- **Arguments are schema-coerced.** The XML carries every value as text; the parser
+  reads the request's `tools[*].function.parameters.properties` and emits `integer`,
+  `number`, `boolean`, `array`, `object` and `null` values as their JSON types
+  (`{"timeout": 30}` not `{"timeout": "30"}`), falling back to the raw string on a
+  parse error or type mismatch. `anyOf`/`oneOf`/union schemas resolve to their first
+  declared type. Tools without a `properties` mapping keep string values.
+- A calls-only turn carries `"content": null` (OpenAI's shape), not `""`.
+- Re-sent assistant turns are normalised: `function.arguments` JSON strings are
+  parsed back into mappings before rendering, because the template iterates
+  `tool_call.arguments|items` and would fail on a string.
+- Version strings, `pyproject.toml` and the FastAPI app all report `0.2.3`;
+  `/health` advertises `"tool_calls": true`.
 
 ### What changed in 0.2.2
 
@@ -188,7 +221,7 @@ Two things to know:
 
 ```bash
 # build the image (compiles libsoniva_infer.so for gfx1201; no GPU needed to build)
-docker build -t soniva-infer:0.2.2 .
+docker build -t soniva-infer:0.2.3 .
 
 # run — mount the checkpoint at /models and pass through the GPUs.
 # Device passthrough only: never use --privileged (it grants the container the
@@ -199,7 +232,7 @@ docker run --rm -it \
   -e SONIVA_API_KEY="${SONIVA_API_KEY:-}" \
   -p 127.0.0.1:8000:8000 \
   -v /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4:/models \
-  soniva-infer:0.2.2
+  soniva-infer:0.2.3
 ```
 
 The container binds `0.0.0.0` internally (so `-p` can reach it); the publish
@@ -320,7 +353,7 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   runtime venv: pip/setuptools are upgraded at build time and `tokenizers` is
   installed without its unused `huggingface-hub` dependency (whose `filelock`
   pin has advisories with no Python-3.10 fix). Re-run it with
-  `docker run --rm --entrypoint bash soniva-infer:0.2.2 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
+  `docker run --rm --entrypoint bash soniva-infer:0.2.3 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
 - **Residual risk.** The image runs as root inside the container (ROCm device
   access), and there is no per-request rate limit or request-size cap. Treat it
   as a single-tenant server behind a proxy.
@@ -361,6 +394,60 @@ start; 128-token generations amortize the warm-up (see Limitations).
   (temperature / top-p / top-k / repetition penalty / seed).
 - **Reset** clears KV, GDN state, conv/PLE rings, the MTP drafter cache and history
   between requests.
+
+## Tool calls
+
+Qwen3.8 writes tool calls as XML, not JSON. Send the usual OpenAI `tools` array; the
+server renders the tool definitions through the chat template and parses the reply:
+
+```bash
+curl -s http://<node>:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "Qwen3.8-Flash-Next-FP8-W4G32-RDNA4",
+  "messages": [{"role": "user", "content": "What is in this repo?"}],
+  "tools": [{"type": "function", "function": {"name": "terminal",
+    "description": "run a shell command",
+    "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
+                   "required": ["command"]}}}],
+  "temperature": 0
+}'
+```
+
+The model emits
+
+```xml
+<tool_call>
+<function=terminal>
+<parameter=command>
+git status --short
+</parameter>
+</function>
+</tool_call>
+```
+
+and the response carries
+
+```json
+{"choices": [{"finish_reason": "tool_calls",
+  "message": {"role": "assistant", "content": null,
+    "tool_calls": [{"id": "call_…", "type": "function",
+      "function": {"name": "terminal",
+                   "arguments": "{\"command\": \"git status --short\"}"}}]}}]}
+```
+
+Streaming sends the same call as deltas: one frame with `index`/`id`/`type`/name,
+then `function.arguments` fragments, then the frame with `finish_reason:
+"tool_calls"`. Join the fragments to get the non-streaming `arguments` string.
+
+Round trip: send the assistant message back with its `content` **and** its
+`tool_calls`, followed by one `{"role": "tool", "tool_call_id": …, "content": …}` per
+result. Echoing the prose matters: the prefix cache is a token-prefix match, so
+dropping the assistant's `content` changes the rendered prefix and re-prefills the
+turn. The server parses `arguments` back into a mapping before rendering, which is
+what the template needs, and the session cache then keeps the prefix.
+
+Text outside a tool call stays in `content` (the template allows reasoning before a
+call, not after it). A generation cut off inside a call returns the raw XML as
+content with `finish_reason: "length"` — the call is not reported.
 
 ## Limitations
 
@@ -410,6 +497,14 @@ start; 128-token generations amortize the warm-up (see Limitations).
   finish, so VRAM returns to the idle baseline instead of keeping 2.2 GiB/card.
 - **Two deep prefills share the slice budget.** Each prefill job gets one slice per
   scheduler pass, so two long prompts advance alternately rather than in parallel.
+- **Tool-call parsing is a text transform, not grammar enforcement.** `tool_choice:
+  "required"` and `{"type": "function", …}` are accepted but not enforced: the server
+  cannot force the model to call a function, it only parses what it emitted. Argument
+  values are `strip()`-ed (the template pads them with newlines), so leading or
+  trailing whitespace inside a parameter is lost; inner newlines and indentation
+  survive. Schema coercion is best-effort: a value that does not parse as the declared
+  type is passed through as the raw string. A call's SSE deltas are emitted when
+  `</function>` closes it, not incrementally per parameter.
 
 
 ## systemd
@@ -444,6 +539,33 @@ interleave probe, SIGTERM drain, and the 9-session gate.
 ctx 262144; OpenAPI `info.version` 0.2.2; unauthenticated `/v1/models` 401; 81/81 tests on
 the node. Live greedy smoke over the tailnet: `finish: stop`, 17 ids ending in 248046
 (`The Eiffel Tower is an iconic iron lattice structure located in Paris, France.`).
+
+**v0.2.3 deploy (2026-12-14):** Python tree synced (library unchanged, `11924f70…`),
+**141/141 tests** on the node (27 ABI guards, 36 hardening, 18 reasoning, 60 tool-call
+tests: parser, streaming/non-streaming equivalence incl. a 300-case fuzz and explicit
+mid-tag splits, schema coercion, `<think>` + prose + call, and route tests through the
+real handler including a 2-turn tool round trip),
+`systemctl restart` → stop/start 10:16:21, engine ready 115.0 s, `/health` 200 at
+~114 s, `NRestarts=0`, OpenAPI `info.version` 0.2.3, `/health` `tool_calls: true`,
+`max_concurrent: 8`, `debug: false`, `budget_bytes: 6979321856`,
+`auth_required: false` (the API key was removed by design earlier the same day). Live
+against the real model, one `terminal` tool offered:
+
+| case | finish | content | prompt | cache hit | gen | wall |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| non-streaming | **tool_calls** | **null** | 298 | 0 | 29 | 1.13 s |
+| streaming (13 frames) | **tool_calls** | `I'll run the command…` (0 XML) | 298 | 0 | 29 | 1.30 s |
+| schema coercion (`timeout: int`, `background: bool`) | **tool_calls** | null | 298 | 0 | 41 | 1.39 s |
+| no `tools` | stop | plain answer | 29 | 0 | 256 | 0.55 s |
+| `tool_choice: "none"` | stop | raw XML (parser bypassed) | 298 | 0 | 29 | 1.24 s |
+| round trip turn 2 (session) | tool_calls | null | 371 | **327** | 66 | **0.71 s** |
+| truncated `max_tokens: 18` | length | raw XML | 298 | 0 | 18 | 1.21 s |
+
+Both response shapes carried `terminal` with
+`arguments: {"command": "git status --short"}`; the coercion case returned
+`{"command": "git status --short", "timeout": 30, "background": true}` with `int` and
+`bool` types; the truncated case returned the raw XML as content with no `tool_calls`.
+Ledger: `lab/experiments/2026-12-14-soniva-infer-tool-calls/`.
 
 **Greedy gate, v0.2.2 vs v0.2.1 (same prompts, `temperature 0`, thinking off, 256 tokens,
 6 requests per arm):**
