@@ -116,6 +116,38 @@ class ValidationTest(unittest.TestCase):
     def test_max_tokens_is_clamped_to_room(self):
         self.assertEqual(server._max_tokens(_body(max_tokens=999), 15), 1)
 
+    def test_max_completion_tokens_is_preferred_over_max_tokens(self):
+        self.assertEqual(
+            server._max_tokens(_body(max_tokens=2, max_completion_tokens=9), 4), 9
+        )
+
+    def test_max_completion_tokens_alone_is_used(self):
+        self.assertEqual(server._max_tokens(_body(max_completion_tokens=7), 4), 7)
+
+    def test_max_completion_tokens_is_clamped_to_room(self):
+        self.assertEqual(server._max_tokens(_body(max_completion_tokens=999), 15), 1)
+
+    def test_max_completion_tokens_zero_does_not_fall_through(self):
+        # 0 must be rejected, not silently replaced by max_tokens or the default.
+        with self.assertRaises(HTTPException) as cm:
+            server._max_tokens(_body(max_tokens=4, max_completion_tokens=0), 4)
+        self.assertEqual(cm.exception.status_code, 400)
+
+    def test_default_cap_is_16384_clamped_to_room(self):
+        # neither field: 16384 default, clamped to ctx 16 - prompt 4 = 12
+        self.assertEqual(server._max_tokens(_body(), 4), 12)
+
+    def test_default_cap_env_override(self):
+        old = os.environ.get("SONIVA_DEFAULT_MAX_TOKENS")
+        os.environ["SONIVA_DEFAULT_MAX_TOKENS"] = "10"
+        try:
+            self.assertEqual(server._max_tokens(_body(), 4), 10)
+        finally:
+            if old is None:
+                os.environ.pop("SONIVA_DEFAULT_MAX_TOKENS", None)
+            else:
+                os.environ["SONIVA_DEFAULT_MAX_TOKENS"] = old
+
     def test_max_tokens_non_positive_is_rejected(self):
         for mt in (0, -3):
             with self.assertRaises(HTTPException):

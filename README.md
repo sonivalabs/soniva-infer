@@ -1,4 +1,4 @@
-# soniva-infer v0.2.3
+# soniva-infer v0.2.4
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
@@ -10,6 +10,19 @@ v0.2.2 fixes the greedy token-id defect found in 0.2.1: every cross-rank argmax 
 now adds the vocab-shard offset `rank × VOCAB_L`, so greedy decode emits correct global
 token ids and reaches EOS. Everything here is measured on a real 4× R9700 node; numbers
 carry the experiment ledger they came from, and anything not yet verified is labelled.
+
+### What changed in 0.2.4
+
+- **Output cap fixed for clients that send neither field.** The cap was read with
+  `max_completion_tokens or max_tokens`, falling back to `512`; a harness that sends
+  neither stopped every request at `gen=512` with `finish_reason: "length"`.
+  `max_completion_tokens` now wins when present (explicit `None` checks, so a supplied
+  `0` is a 400 instead of silently falling through to `max_tokens`), and the no-cap
+  default is **16384** (`SONIVA_DEFAULT_MAX_TOKENS`), clamped to `ctx − prompt`.
+  Measured live: `max_completion_tokens: 520` → `gen 520`; `8` with `max_tokens: 512`
+  → `gen 8`; no cap → `gen 2807, stop`.
+- Version strings, `pyproject.toml` and the FastAPI app report `0.2.4`. Python only —
+  `libsoniva_infer.so` and the engine source are untouched.
 
 ### What changed in 0.2.3
 
@@ -221,7 +234,7 @@ Two things to know:
 
 ```bash
 # build the image (compiles libsoniva_infer.so for gfx1201; no GPU needed to build)
-docker build -t soniva-infer:0.2.3 .
+docker build -t soniva-infer:0.2.4 .
 
 # run — mount the checkpoint at /models and pass through the GPUs.
 # Device passthrough only: never use --privileged (it grants the container the
@@ -232,7 +245,7 @@ docker run --rm -it \
   -e SONIVA_API_KEY="${SONIVA_API_KEY:-}" \
   -p 127.0.0.1:8000:8000 \
   -v /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4:/models \
-  soniva-infer:0.2.3
+  soniva-infer:0.2.4
 ```
 
 The container binds `0.0.0.0` internally (so `-p` can reach it); the publish
@@ -338,10 +351,13 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   non-loopback bind.
 - **`/debug/last` is opt-in.** The route is registered only with `--debug`; it
   returns the last request's token ids and timing.
-- **Input validation.** Prompt length and `max_tokens` are checked against ctx
+- **Input validation.** Prompt length and the output cap are checked against ctx
   in the HTTP layer, again in the ctypes binding, and again in the C ABI, which
   also rejects out-of-vocabulary token ids, null pointers and non-finite
-  sampling parameters. The engine never writes outside its KV cache: the M=4
+  sampling parameters. `max_completion_tokens` is preferred over `max_tokens`
+  when both are sent; with neither, the cap defaults to 16384
+  (`SONIVA_DEFAULT_MAX_TOKENS`) and is clamped to the context left after the
+  prompt. The engine never writes outside its KV cache: the M=4
   speculative verify pass needs four positions, so the last rounds near ctx fall
   back to single-token decode.
 - **Chat templates are sandboxed.** A model-supplied `chat_template.jinja` runs
@@ -353,7 +369,7 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   runtime venv: pip/setuptools are upgraded at build time and `tokenizers` is
   installed without its unused `huggingface-hub` dependency (whose `filelock`
   pin has advisories with no Python-3.10 fix). Re-run it with
-  `docker run --rm --entrypoint bash soniva-infer:0.2.3 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
+  `docker run --rm --entrypoint bash soniva-infer:0.2.4 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
 - **Residual risk.** The image runs as root inside the container (ROCm device
   access), and there is no per-request rate limit or request-size cap. Treat it
   as a single-tenant server behind a proxy.

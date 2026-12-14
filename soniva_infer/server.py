@@ -382,9 +382,14 @@ def _max_tokens(body: Any, prompt_len: int) -> int:
             f"prompt of {prompt_len} tokens does not fit ctx={ctx} "
             "(at least one output token must fit)",
         )
-    mt = getattr(body, "max_completion_tokens", None) or getattr(body, "max_tokens", None)
+    # OpenAI clients send one or the other; `max_completion_tokens` wins when
+    # both are present (it is the newer field). Explicit None checks keep a
+    # supplied 0/-1 a validation error instead of silently falling through.
+    mt = getattr(body, "max_completion_tokens", None)
     if mt is None:
-        mt = int(os.environ.get("SONIVA_DEFAULT_MAX_TOKENS", "512"))
+        mt = getattr(body, "max_tokens", None)
+    if mt is None:
+        mt = int(os.environ.get("SONIVA_DEFAULT_MAX_TOKENS", "16384"))
     try:
         mt = int(mt)
     except (TypeError, ValueError) as exc:
@@ -937,7 +942,7 @@ async def lifespan(app: FastAPI):
         log.info("engine closed in %.1fs", time.perf_counter() - t0)
 
 
-app = FastAPI(title="soniva-infer", version="0.2.3", lifespan=lifespan)
+app = FastAPI(title="soniva-infer", version="0.2.4", lifespan=lifespan)
 
 
 @app.exception_handler(EngineFailure)
