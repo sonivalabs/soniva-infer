@@ -9,19 +9,40 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <cstdlib>
+#include <string>
+#include <vector>
 #include "soniva_infer.h"
 
 constexpr int SNV_CMAX = 256;
 constexpr int SNV_MG = 8;
 constexpr int SNV_LDA = 72;
 constexpr int SNV_LDB = 72;
+// Hard KV ceiling. The model's native window is 262144 (config
+// max_position_embeddings); the library clamps any larger request to the 65536
+// default, and prefill rejects n_tokens above this.
+constexpr int SNV_CTX_MAX = 262144;
 
 enum {
   SONIVA_REQ_NONE = 0,
   SONIVA_REQ_PREFILL = 1,
   SONIVA_REQ_STEP = 2,
   SONIVA_REQ_RESET = 3,
-  SONIVA_REQ_SHUTDOWN = 4
+  SONIVA_REQ_SHUTDOWN = 4,
+  SONIVA_REQ_SESS_CREATE = 5,
+  SONIVA_REQ_SESS_DESTROY = 6,
+  SONIVA_REQ_SESS_BIND = 7,
+  SONIVA_REQ_SESS_OFFLOAD = 8,
+  SONIVA_REQ_SESS_STATS = 9,
+  SONIVA_REQ_PREFILL_DELTA = 10,
+  SONIVA_REQ_SESS_RESET = 11,
+  SONIVA_REQ_SESS_LRU = 12,
+  SONIVA_REQ_REWIND = 13,
+  SONIVA_REQ_PREFILL_BEGIN = 14,
+  SONIVA_REQ_PREFILL_SLICE = 15
 };
 
 static std::mutex g_mu;
@@ -43,9 +64,14 @@ static int g_mtp_acc[4] = {0, 0, 0, 0};
 static std::thread g_engine_thread;
 
 static std::function<int(int, int)> g_step;
-static std::function<int(const int32_t *, int)> g_prefill_token, g_prefill_chunk;
+static std::function<int(const int32_t *, int)> g_prefill_token;
+static std::function<int(const int32_t *, int, int)> g_prefill_chunk;
 static std::function<void()> g_reset_fn;
 static int g_pos = 0, g_pending_tok = 0, g_ctx_v = 0;
+// last greedy MTP round, for soniva_step_rewind(): base position and the target's
+// per-row argmax (vid[r] = the token after position base+r).
+static int g_last_mtp_base = -1;
+static int g_last_mtp_vid[4] = {0, 0, 0, 0};
 // A step() is only legal after a successful prefill() and before reset().
 static bool g_prefilled = false;
 static std::vector<int> g_hist;
@@ -124,5 +150,76 @@ static int soniva_sample_from_logits(const soniva_sampling_cfg &cfg, const std::
   }
   return idx[keep - 1];
 }
+
+// ---------------------------------------------------------------- v0.2 sessions
+// v0.2b: per-session state lives in VRAM, not pinned host RAM.  KV is stored as
+// E4M3 (one fp32 scale per (token, tensor) row) in a lazily grown device region;
+// the fixed GDN/PLE/residual state is a per-session device block.  Both swap
+// directions are D2D, so a bind no longer crosses PCIe.
+constexpr int SNV_MAX_SESSIONS = 64;
+
+struct SnvHostSess {
+  bool used = false;
+  std::string key;
+  int cap = 0;                    // tokens the session's KV region can hold
+  int pos = -1;                   // g_pos at last offload (-1: nothing decoded)
+  int pending = 0;                // g_pending_tok at last offload
+  bool mid = false;               // offloaded in the middle of a prefill run
+  std::vector<int32_t> hist;      // prompt + generated, size == pos + 1
+  void *fixed[TP] = {nullptr, nullptr, nullptr, nullptr};   // device: GDN/PLE/residual
+  uint8_t *kv8[TP] = {nullptr, nullptr, nullptr, nullptr};  // device: E4M3 payload
+  float *kvsc[TP] = {nullptr, nullptr, nullptr, nullptr};   // device: per-row scales
+  long swaps = 0;
+  long long swap_us = 0;
+  long long alloc_us = 0;   // cumulative device-allocation time (first swap/growth)
+  long long kv_us = 0;      // of which the KV region
+  double last_used = 0.0;
+};
+static std::vector<SnvHostSess> g_sess;
+// v0.2b FP8 KV pool accounting (per rank; all four ranks are identical). Read by
+// the ABI for /health and by session_ensure for admission.
+static size_t g_pool_committed = 0;      // KV payload + scales + fixed blocks
+static size_t g_pool_budget = (size_t)5 << 30;
+static long long g_pool_tokens = 0;      // sum of session caps, in tokens
+// rank-0 logits pointer for the FP8 round-trip fidelity probe (soniva_last_logits)
+static float *g_lm_logits0 = nullptr;
+// Working-set KV tensor pointers (pool order: fa K, fa V per layer, then drafter
+// K,V) for the KV round-trip fidelity probe. Stable for the process lifetime.
+static void *g_kvt[TP][64];
+static int g_nkvt = 0;
+static int g_hot = -1;                       // session in the working set
+static std::atomic<bool> g_cancel_req{false};
+
+// Pinned host allocation (hipHostMalloc) with a pageable malloc fallback. Pinned
+// matters: hipMemcpyAsync to pageable memory degrades to a blocking copy, which
+// serialises the four ranks' swaps instead of running them in parallel.
+static void *snv_host_alloc(size_t bytes, unsigned char &pinned) {
+  void *p = nullptr;
+  if (hipHostMalloc(&p, bytes, hipHostMallocDefault) == hipSuccess && p) {
+    pinned = 1;
+    return p;
+  }
+  // Pageable fallback: correct, but hipMemcpyAsync then degrades to a blocking
+  // copy, so a swap serialises the four ranks. Warn once per allocation.
+  fprintf(stderr, "snv_host_alloc: pinned alloc of %zu B failed, using malloc\n", bytes);
+  pinned = 0;
+  return malloc(bytes);
+}
+static void snv_host_free(void *p, unsigned char pinned) {
+  if (!p) return;
+  if (pinned) hipHostFree(p);
+  else free(p);
+}
+
+// request payload/response slots for the session calls
+static std::string g_req_key;
+static int64_t g_req_handle = -1;
+static int64_t g_req_out_handle = -1;
+static int g_req_out_reused = 0, g_req_out_prefilled = 0, g_req_out_swapped = 0;
+static int g_req_out_done = 0;   // prefill slice: 1 when the run reached the end
+static long long g_req_out_swap_us = 0;
+static int64_t g_req_stats[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+static int g_req_lru_n = 0;
+static int64_t g_req_lru[SNV_MAX_SESSIONS];
 
 // ---------------------------------------------------------------- chunk kernels

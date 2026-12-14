@@ -19,6 +19,7 @@ SRC_SHA = "14538a1dc0778039d293e009fa6348ca7ab0752b1f06a748ef3741765a33eac4"
 
 P1 = os.path.join(HERE, "snv_kernels_part1.inc")
 P2 = os.path.join(HERE, "snv_kernels_part2.inc")
+P3 = os.path.join(HERE, "snv_pool.inc")
 BODY = os.path.join(HERE, "snv_body.inc")
 
 
@@ -65,7 +66,7 @@ def main() -> None:
 
     # ---- 2. ctx from max_ctx
     old_ctx = "  int ctx = 65536;   // KV capacity: must exceed S + max_new"
-    new_ctx = "  int ctx = (max_ctx > 0 && max_ctx <= 65536) ? max_ctx : 65536;"
+    new_ctx = "  int ctx = (max_ctx > 0 && max_ctx <= SNV_CTX_MAX) ? max_ctx : 65536;"
     must(src, old_ctx, "ctx line")
     src = src.replace(old_ctx, new_ctx, 1)
 
@@ -98,7 +99,8 @@ def main() -> None:
     at = must(src, setup_marker, "setup marker")
     prelude = (open(os.path.join(HERE, "snv_prelude.inc")).read()
                + open(P1).read()
-               + open(P2).read())
+               + open(P2).read()
+               + open(P3).read())
     src = src[:at] + prelude + "\n" + src[at:]
 
     # ---- 7. append the exported API

@@ -1,12 +1,13 @@
 """soniva-infer — OpenAI-compatible serving layer over libsoniva_infer.so.
 
-v0.1: Python binding, sandboxed chat-template tokenizer, FastAPI server.
+v0.2b: interleaved multi-user sessions (one active session per user, prefix continuation,
+host-RAM state swap), bounded admission, drain-on-SIGTERM.
 """
 
 import logging
 import os
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 def _configure_logging() -> None:

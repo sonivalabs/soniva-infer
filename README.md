@@ -1,23 +1,55 @@
-# soniva-infer v0.1
+# soniva-infer v0.2.0
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
 It serves `/v1/chat/completions` and `/v1/completions` over SSE, and greedy decode
 runs the engine's **MTP speculative loop** (K=3 drafter + M=4 target verify) captured
-as **HIP graphs**, reaching **190–207 tok/s** on 128-token generations.
+as **HIP graphs**, reaching **191–214 tok/s** on 128-token generations.
 
-Everything here is measured on a real 4× R9700 node; the benchmark table in
-§Benchmarks is the verified v0.1 gate.
+v0.2.0 adds **interleaved multi-user serving**: up to `--max-concurrent` requests run
+at once, each user's prefill is sliced so it yields to other users' decode rounds,
+and every session's state (FP8-compressed KV + fixed GDN/PLE state) lives in VRAM so
+a swap is device-to-device instead of PCIe. Everything here is measured on a real
+4× R9700 node; numbers carry the experiment ledger they came from, and anything not
+yet verified is labelled.
+
+### What changed in 0.2.0 (vs the v0.1.0 security-audited release)
+
+- **`chat_template_kwargs` no longer 500s on `enable_thinking`.** The route passed
+  `enable_thinking` explicitly *and* forwarded the copy from `chat_template_kwargs`,
+  so `{"enable_thinking": false}` raised `TypeError: got multiple values for keyword
+  argument`. The top-level field now wins, the kwargs copy is consumed, and the
+  duplicate can no longer reach `render_chat` (7 regression tests).
+- **`reasoning_content` splitting actually fires with thinking on.** This
+  checkpoint's chat template already opens the block in the *generation prompt*
+  (`<|im_start|>assistant\n\n\n<think>\n`), so the stream only ever carries the
+  closing `</think>`. The splitter now starts in think state when the rendered
+  prompt ends with the opening marker, so reasoning lands in `reasoning_content`
+  instead of leaking into `content` (measured: `reasoning_chars` 113 on a 2+2 turn).
+- Version strings, `pyproject.toml` and the FastAPI app all report `0.2.0`.
 
 ## Highlights
 
+- **Interleaved decode** — a deep prefill no longer blocks the queue. Measured on
+  9 concurrent sessions with one ~64K cold prefill: the worst stall any decoding
+  user saw *during* that prefill was **368.9 ms**, against 273 s in v0.2a.
+- **FP8 KV pool in VRAM** — 26 KV tensors stored E4M3 with one fp32 scale per
+  (token, tensor) row, 6 760 B/token/rank, grown lazily so idle VRAM is unchanged.
+  Session state swaps D2D: **3.5 ms at 9K tokens** (was 26.5–27.5 ms over PCIe).
+- **`reasoning_content` split** — `<think>…</think>` is returned as an OpenAI-style
+  `reasoning_content` delta, so thinking-on clients keep the prefix cache instead of
+  cold-prefilling every turn.
 - **MTP speculative decode** — one `soniva_step` returns 1–4 accepted tokens per round;
   committed tokens are the target's own greedy argmax (exact on realistic prompts).
 - **HIP graphs** — the drafter chain (132 nodes/rank) and the M=4 verify pass
   (1099 nodes/rank) are captured once and replayed, so no per-token launch overhead.
 - **Chunked prefill** — 256-token chunks, ~3.4× faster prefill than token-by-token.
 - **Byte-level incremental detokenizer** — multi-byte UTF-8 never breaks mid-stream.
+- **Bounded admission and clean shutdown** — `--max-queue` returns HTTP 429 under
+  load; SIGTERM cancels in-flight prefills and joins the engine thread, so a restart
+  never inherits a working set still held by a dying prefill.
 - **OpenAI-compatible** — works with the `openai` Python SDK and plain `curl`.
+
 
 ## Hardware requirements
 
@@ -40,6 +72,68 @@ linear-attention layers + 12 full-attention layers, 512 routed experts top-10, f
 hyper-connection streams). Dense projections are **FP8 E4M3** with per-row scales; the
 512 routed experts are **INT4 g32**. The native MTP drafter ships in the checkpoint
 (`mtp.*` tensors). ~120 GB on disk.
+
+## Multi-user sessions
+
+One **session** is one user's conversation state: target KV, drafter KV, the 36 GDN
+layers' recurrent state, the conv/PLE rings, the decode residual carriers and the
+token history. The decode graphs bake those pointers at capture time, so exactly one
+session occupies the graph-captured bf16 working set (the *hot* session); every other
+session's state lives in **VRAM**, in a per-session region sized to its position, not
+to `ctx`.
+
+A request selects its session by `X-Session-ID`, the OpenAI `user` field, or a hash
+of the bearer key (in that order). One session per key: a new conversation from the
+same key overwrites the previous one.
+
+On a request the server:
+
+1. binds the user's session — quantising the previously hot one into its pool region
+   and dequantising this one back into the working set, plus a D2D copy of the
+   143.6 MB/rank fixed GDN/PLE state;
+2. prefills only the **longest common prefix** with the stored history
+   (`ids[lcp:]`, starting at `base = lcp`), which is the same arithmetic as a cold
+   prefill — the GDN state continues, nothing is recomputed;
+3. decodes, then leaves the state in place for the next turn.
+
+A prompt that is *not* an extension of the stored history (edited conversation, new
+topic) triggers a cold prefill.
+
+**FP8 is a storage format here, not a decode format.** The locked `attn_splitk` reads
+bf16 `uint16` pairs inside the verify graph, so decode still reads the bf16 working
+set; the pool only compresses what sits *outside* it. Per-session cost, per rank:
+**6 760 B/token** (26 KV tensors: 24 target + the drafter's 2, each 256 E4M3 bytes
+plus a 4-byte row scale) plus **143.6 MB fixed**. Across 4 ranks: 16K tokens →
+0.43 GB, 128K → 3.5 GB, 256K → 7.0 GB of pool budget. The budget is
+`--kv-pool-gb` GiB **per card** (default 5.0); regions grow by doubling from 8192
+tokens, so idle VRAM is unchanged until sessions actually grow.
+
+VRAM is 23.62 GiB/card idle at 262144 (weights 20.31 + bf16 working KV 3.00 +
+drafter 0.25 + score cache 0.15), 25.98 GiB/card sampled peak during a 9-session run
+with a ~64K prefill, and 59 MB/card after shutdown.
+
+Measured on the reference 4× R9700 node (`libsoniva_infer.so` `3764348e…`; ledgers in
+the lab repo):
+
+| metric | v0.2a | v0.2b |
+| --- | ---: | ---: |
+| state swap, 33 ↔ 9 028 tokens | 26.5–27.5 ms | **3.5 ms** |
+| state swap, ~36K ↔ 9K | ~70 ms | **4.8 ms** |
+| cached turn at 9 051 tokens, TTFT | 178 ms | **16.7 ms** |
+| cold turn at 9 051 tokens, TTFT | 26 147 ms | 26 147 ms |
+| FP8 KV round-trip, per-row cosine | — | **0.99963–0.99966** |
+| 9-session gate, worst stall inside a ~64K prefill | 273 s | **368.9 ms** |
+
+Two things to know:
+
+- **Thinking mode now round-trips cleanly.** `<think>…</think>` is split into
+  `reasoning_content`; a client that sends both `content` and `reasoning_content`
+  back reproduces the generated prefix and keeps the cache. `enable_thinking: false`
+  also works. `/v1/completions` returns raw text.
+- **KV growth is a one-off spike.** A session's pool region doubles from an
+  8 192-token first bucket, so the turn where a session first crosses 8 192 tokens
+  pays a single device allocation (much cheaper than the old 894 ms pinned-host
+  allocation). It happens once per session.
 
 ## Quickstart
 
@@ -85,12 +179,33 @@ venv/bin/pip install -e .
 venv/bin/soniva-infer serve \
     --model-dir /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4 \
     --lib ./libsoniva_infer.so \
-    --host 127.0.0.1 --port 8000 --max-ctx 65536
+    --host 127.0.0.1 --port 8000 --max-ctx 262144 \
+    --max-queue 32 --max-sessions 16 --max-concurrent 4 --kv-pool-gb 5.0
 ```
 
 `--host` defaults to `127.0.0.1`; pass `--host 0.0.0.0` only when you have set
 `SONIVA_API_KEY` and a firewall/proxy in front. `--debug` enables `/debug/last`
-(off by default; it echoes the last request's token ids).
+(off by default; it echoes the last request's token ids) and `/debug/sessions`
+(the library's own per-session counters: pos, hist_len, host bytes, swaps).
+
+### Serving knobs
+
+| flag / env | default | meaning |
+| --- | ---: | --- |
+| `--max-ctx` | 65536 | KV capacity in tokens; up to **262144** (the model's native window) |
+| `--max-queue` | 32 | requests allowed to wait for a serving slot before HTTP 429 |
+| `--max-sessions` | 8 | resident user sessions kept in the KV pool before LRU eviction |
+| `--max-concurrent` | 4 | requests allowed to run at once; the engine interleaves their decode rounds and prefill slices |
+| `--kv-pool-gb` | 5.0 | FP8 KV pool budget **per card** in GiB; LRU eviction above it |
+| `SONIVA_SLICE_TOK` | 64 | tokens per prefill slice when more than one request is active. Lower = fairer decode (32 gave a 369 ms worst stall), higher = faster prefill (128 cost +21 % prefill for 454 ms inter-round) |
+| `SONIVA_TOKEN_TIMEOUT` | 600 | seconds with no token before a request is aborted; must exceed the longest prefill |
+| `SONIVA_SCORE_CACHE_TOKENS` | 16384 | resident attention score-buffer size (151 MB/card at 16384); longer prompts use a transient buffer shared by all live prefill runs and freed when they finish |
+
+At 262144 the KV cache is 3.0 GiB/card plus up to 2.2 GiB of transient score
+buffers during a full-window prefill (~21 min), so set `SONIVA_TOKEN_TIMEOUT`
+above the longest prefill you expect, e.g. `SONIVA_TOKEN_TIMEOUT=1800`, or the
+request is aborted while prefill is still running.
+
 
 ## OpenAI SDK example
 
@@ -179,7 +294,9 @@ Greedy streaming over HTTP/SSE, 3 runs per cell, `ignore_eos` with fixed output 
 
 Plain single-token decode (no speculation, same binary) is **~99 tok/s** at 128 tokens
 (10.1 ms/token), so the 128-token speculative runs are a **1.92× / 2.09×** speedup.
-**VRAM: 22.68 GB/card steady** (11.5 GB free on a 34.2 GB card), init 114.7 s.
+**VRAM: 22.68 GiB/card steady** at `--max-ctx 65536` (11.5 GiB free on a 34.2 GB
+card), init 114.7 s. At the native 262144 the working set is **23.63 GiB/card**
+idle and 25.69 GiB/card at peak during a full-window prefill.
 Greedy identity is **exact vs plain decode on the official chat prompt (5/5 runs)**.
 
 The 32/64-token runs are lower because the drafter's KV cache is cold at generation
@@ -200,15 +317,100 @@ start; 128-token generations amortize the warm-up (see Limitations).
 
 ## Limitations
 
-- **Single active stream.** Concurrent HTTP requests queue (an `asyncio.Semaphore(1)`);
-  real concurrency needs multi-sequence KV, which the ABI does not expose.
+- **One hot sequence at a time, N interleaved.** The decode graphs bake one working
+  set, so a decode round runs for one session at a time; the scheduler round-robins
+  them. With `--max-concurrent 4` and a deep prefill running, a decoding user sees
+  inter-round gaps of ~200–370 ms rather than 16 ms — that is the price of
+  interleaving, and it is bounded by `SONIVA_SLICE_TOK`. Aggregate throughput at c>1
+  is roughly one stream's tok/s; sessions buy fairness, not parallel decode.
+- **Native FP8 decode is not implemented.** `attn_splitk` reads bf16 KV inside the
+  locked verify graph, so the pool is storage-only and the bf16 working set stays
+  resident (3.25 GiB at 262144). Reading KV as E4M3 in decode is the only route to
+  4 × 256K resident without it, and is deferred to a v0.3 spike because it replaces
+  locked kernels and risks the 16.2–16.4 ms/round MTP gate.
 - **Greedy exactness at marginal near-ties.** The M=4 verify kernels differ from the
   M=1 decode only by the MoE `k_down_idx` atomic order; on prompts with a near-tie the
   speculative output can flip vs the plain decode. Realistic prompts are exact.
 - **32/64-token throughput < 150 tok/s** because the drafter KV is cold at generation
-  start (the chunked prefill does not warm it). 128-token generations reach 190–207.
+  start (the chunked prefill does not warm it). 128-token generations reach 191–214.
 - **Sampled requests do not speculate** (the verify pass yields argmax only, so no
   exact rejection sampling).
+- **Greedy (MTP) decode can fall into a repetition loop on short prompts.** Measured
+  on the reference node 2026-12-13: at `temperature: 0` a 2+2 turn and a one-sentence
+  Eiffel Tower turn both degenerated into repeated fragments (`…Final: 4.` /
+  `The_limbs of the_limbs of…`) while `temperature: 0.7` returned `4` on the same
+  prompt. The sampled path is single-token and clean, so the loop tracks the
+  speculative round (3.0 tok/round at temp 0 vs 1.0 sampled); the cause is not
+  isolated. Treat greedy as unverified for short generations until it is.
+- **Long context costs quadratically in prefill.** At 262144 tokens prefill is
+  4.94 ms/token (1274 s for 258002 tokens) against 2.94 ms/token at 64K, because the
+  per-chunk score buffers are written and re-read (≈824 GB of traffic per rank). Decode
+  at 258K depth is 47.6 tok/s.
+- **Score buffers are capped, not prompt-sized.** A static `S`/`P` at
+  `SONIVA_SCORE_CACHE_TOKENS` (151 MB/card at the 16384 default) is resident; a longer
+  prompt gets a transient buffer shared by all live prefill runs and freed when they
+  finish, so VRAM returns to the idle baseline instead of keeping 2.2 GiB/card.
+- **Two deep prefills share the slice budget.** Each prefill job gets one slice per
+  scheduler pass, so two long prompts advance alternately rather than in parallel.
+
+
+## systemd
+
+`deploy/soniva-infer.service` + `deploy/soniva-infer.env.example` run the server
+across reboots:
+
+```bash
+sudo cp deploy/soniva-infer.service /etc/systemd/system/
+sudo cp deploy/soniva-infer.env.example /etc/soniva-infer.env   # edit first
+sudo systemctl daemon-reload && sudo systemctl enable --now soniva-infer
+```
+
+The unit uses `KillSignal=SIGTERM`, `KillMode=mixed`, `TimeoutStopSec=120`. The
+server's SIGTERM handler cancels every in-flight request and the library's
+prefill before letting uvicorn wind down, so a stop/restart never leaves the
+engine thread holding ~25.7 GiB while the next init tries to allocate it — the
+v0.1 failure mode. Measured: 8 in-flight requests cancelled, process exit in
+**7.0 s**, VRAM back to 59 MB/card 3 s later.
+
+## Verification status
+
+Verified on the reference 4× R9700 node (`3764348e…`): 34 tests (23 hardening + 11
+reasoning splitter), the FP8 pool probe (swap cost, VRAM, round-trip fidelity), the
+interleave probe, the B=1 MTP regression check, SIGTERM drain, and the 9-session gate.
+
+**The gate (2026-12-12):** 4 buddies + 4 agent swarms (5.8K–23.2K tokens) + one ~64K
+cold prefill, all fired at once behind `--max-concurrent 4` and
+`SONIVA_SLICE_TOK=32` — **21 requests, 0 failed, 0 cancelled, 0 rejected, 0 evicted,
+204.2 s wall, 9 sessions resident**:
+
+| class | streams | TTFT | round p90 | round max |
+| --- | ---: | ---: | ---: | ---: |
+| deep (~64K cold prefill) | 1 | 204.2 s (3.17 ms/token) | 19.9 ms | 20.2 ms |
+| buddies (cached turn 3) | 4 | 1.24 / 1.83 / 1.60 / 5.29 s | 220–227 ms | 232–360 ms |
+| swarms (cached turn 2) | 4 | 2.34 / 2.02 / 6.37 / 7.74 s | 204–227 ms | 222–369 ms |
+
+**Worst inter-round stall any decoding user saw inside the deep prefill window:
+368.9 ms** (gate: < 0.5 s). The deep prefill ran at 3.17 ms/token against 2.91
+uninterleaved (+9 %). VRAM: 23.62 GiB idle → 25.0 after warm → 26.17 with nine
+sessions resident; **25.98 GiB sampled peak** (2 s `rocm-smi` poll; arithmetic bound
+27.6 GiB), against a `≤30.0` gate. After SIGTERM: **59 MB/card** on all four GPUs —
+no leak.
+
+B=1 regression, 11 × 128-token greedy generations: round p50 median **16.47 ms**
+(min 16.32, max 16.58) vs v0.2a's 16.41, i.e. +0.4 % and inside the engine's own
+run-to-run p90 spread (16.45–16.63); decode **191–214 tok/s**. The STEP handler and
+the locked GV/GC graphs are unchanged and a single active job takes the exclusive
+path, so this is variance rather than a structural regression.
+
+FP8 round-trip on real KV rows: per-row cosine **0.99963–0.99966**, max relative
+error 5.8 % (E4M3 bound 6.25 %), dequantised working set matches the pool to bf16
+rounding.
+
+**Not verified / open:** native FP8 decode (v0.3 spike); two concurrent deep prefills
+are serialised per scheduler pass; sampled requests still do not speculate. Parity is
+reported as "inside the cold/cold noise band" because two identical cold prefills of
+the same prompt disagree on the first token (760 / 27775) — reproduced on the v0.2a
+library, so it is engine nondeterminism, not a v0.2b change.
 
 ## Layout
 
@@ -216,6 +418,7 @@ start; 128-token generations amortize the warm-up (see Limitations).
 soniva_infer/     Python package: binding, tokenizer, server, cli
 engine/           locked engine source + make_libsoniva.py + soniva_infer.h
 tests/            hardening + C-ABI guard regression tests (no GPU needed)
+deploy/           systemd unit + environment example
 pyproject.toml    package metadata (pip install -e .)
 Dockerfile        ROCm 7.2.4 build + serve image
 ```

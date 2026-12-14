@@ -1,24 +1,40 @@
 """OpenAI-compatible FastAPI server over ``libsoniva_infer.so``.
 
-Design (v0.2, M2):
+Design (v0.2):
 
-* one engine process, one sequence, one ``soniva-engine`` thread (the ABI's
-  threading contract);
+* one engine process, one graph-captured VRAM working set, one ``soniva-engine``
+  thread (the ABI's threading contract);
 * requests are serialised by an ``asyncio.Semaphore(1)`` and queued in the
-  engine's job queue, so concurrent hits queue instead of crashing;
+  engine's job queue, so concurrent hits queue instead of crashing; the queue is
+  bounded (``--max-queue``) and overflow is refused with HTTP 429;
+* each request carries a **session key** (``X-Session-ID`` header, OpenAI ``user``
+  field, or a hash of the bearer key).  One session per user: the engine binds
+  that user's state into the VRAM working set (offloading whichever session was
+  hot to pinned host RAM) and prefills only the delta against the stored history,
+  so an interleaved turn costs a state swap plus a few hundred tokens instead of
+  a full prefill;
+* sessions beyond ``--max-sessions`` / ``--kv-pool-gb`` are dropped
+  least-recently-used first;
 * the decode loop runs on the serving thread and pushes token ids into an
   ``asyncio.Queue`` via ``call_soon_threadsafe``; uvicorn only wakes to
   detokenize and write an SSE frame, so HTTP overhead does not enter the
   inter-token interval;
-* cancellation sets a ``threading.Event`` checked between decode steps and
-  always resets the engine (KV / GDN state / rings) afterwards.  A cancel that
-  lands during prefill cannot interrupt the prefill; the next request queues
-  behind the in-flight chunk.
+* cancellation sets a ``threading.Event`` checked between decode steps **and**
+  the library's cooperative prefill cancel, so a cancelled request stops within
+  one 256-token chunk instead of after a 21-minute prefill;
+* a ``<think>…</think>`` block in the generation is split out into an OpenAI-style
+  ``reasoning_content`` delta (``reasoning.py``), so a thinking-on client that
+  re-sends both fields reproduces the generated prefix and keeps the session
+  cache instead of cold-prefilling every turn;
+* SIGTERM drains: in-flight requests are cancelled, the engine thread is joined,
+  and only then does the process exit — so a restart never inherits a working set
+  still held by a dying prefill.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -28,7 +44,7 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
 
 from fastapi import FastAPI, HTTPException, Request
@@ -36,12 +52,47 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .binding import EngineError, SonivaEngine, load_sampling
+from .reasoning import ThinkSplitter, prompt_opens_think
 from .tokenizer import SonivaTokenizer
 
 log = logging.getLogger("soniva.server")
 
+# A request is aborted if the engine emits no token for this long. It has to
+# cover the longest prefill the server can accept: at ~5 ms/token a full
+# 262144-token prompt needs ~1300 s, so the default only suits short contexts.
+# Set SONIVA_TOKEN_TIMEOUT to raise it (seconds).
+TOKEN_TIMEOUT = float(os.environ.get("SONIVA_TOKEN_TIMEOUT", "600"))
+
+# Per-session VRAM cost, mirroring the library's pool layout (engine/snv_body.inc):
+# 26 KV tensors (24 target + the drafter's 2) at 260 B/token/rank (E4M3 payload +
+# one fp32 row scale) across 4 ranks, plus 143.6 MB/rank of fixed GDN/PLE state.
+# Used for admission and LRU eviction against the --kv-pool-gb budget.
+_SESS_KV_B_PER_TOKEN_PER_RANK = 6760
+_SESS_FIXED_B_PER_RANK = 143_600_000
+_SESS_RANKS = 4
+
+
+def _est_session_bytes(hist_len: int) -> int:
+    """VRAM bytes for a session whose history is `hist_len` tokens.
+
+    The library grows its KV region by doubling from 8192 up to ctx, so bill the
+    bucket, not the exact length.
+    """
+    cap = 8192
+    while cap < hist_len and cap < 262144:
+        cap *= 2
+    return _SESS_RANKS * (_SESS_KV_B_PER_TOKEN_PER_RANK * cap + _SESS_FIXED_B_PER_RANK)
+
 
 # --------------------------------------------------------------------------- state
+@dataclass
+class SessionInfo:
+    handle: int
+    hist_len: int = 0
+    last_used: float = 0.0
+    swaps: int = 0
+
+
 @dataclass
 class ServingState:
     engine: Optional[SonivaEngine] = None
@@ -49,10 +100,23 @@ class ServingState:
     model_id: str = "soniva"
     started: float = 0.0
     inflight: int = 0
+    waiting: int = 0
     served: int = 0
     cancelled: int = 0
+    rejected: int = 0
+    evicted: int = 0
     sem: Optional[asyncio.Semaphore] = None
     metrics_path: Optional[str] = None
+    # v0.2 admission / session policy
+    max_queue: int = 32
+    max_sessions: int = 8
+    max_concurrent: int = 4
+    host_budget_bytes: int = 48 << 30
+    sessions: dict[str, SessionInfo] = field(default_factory=dict)
+    active_keys: set = field(default_factory=set)
+    active_cancels: set = field(default_factory=set)
+    stopping: bool = False
+    drain_reason: str = ""
 
 
 STATE = ServingState()
@@ -83,6 +147,11 @@ def _env_flag(name: str) -> bool:
 
 # /debug/last exposes the last request's token ids: opt-in only (`--debug`).
 DEBUG = _env_flag("SONIVA_DEBUG")
+# Split a ``<think>…</think>`` block out of the generation into ``reasoning_content``.
+# On by default: a thinking-on client that re-sends both fields reproduces the
+# generated prefix and keeps the session cache.  SONIVA_NO_REASONING_SPLIT=1
+# restores the raw single-field shape (A/B control).
+DEFAULT_SPLIT_REASONING = not _env_flag("SONIVA_NO_REASONING_SPLIT")
 # Optional bearer auth. When set, every route except /health requires
 # `Authorization: Bearer <key>`.  Empty/unset means the server is open, so the
 # CLI refuses to bind a non-loopback address without it.
@@ -132,6 +201,7 @@ class ChatCompletionRequest(BaseModel):
     chat_template_kwargs: Optional[dict] = None
     tools: Optional[list] = None
     soniva: Optional[dict] = None
+    user: Optional[str] = None
 
 
 class CompletionRequest(BaseModel):
@@ -152,9 +222,91 @@ class CompletionRequest(BaseModel):
     ignore_eos: bool = False
     echo: bool = False
     soniva: Optional[dict] = None
+    user: Optional[str] = None
 
 
 # --------------------------------------------------------------------------- helpers
+def _user_key(request: Request, body: Any) -> str:
+    """Session key: X-Session-ID > OpenAI `user` > bearer-key hash > "anon".
+
+    One session per key, so two conversations sharing a key overwrite each
+    other.  The bearer hash keeps different API keys apart when no explicit id
+    is sent.
+    """
+    sid = request.headers.get("x-session-id")
+    if sid and sid.strip():
+        return "sid:" + sid.strip()[:200]
+    u = getattr(body, "user", None)
+    if u is not None and str(u).strip():
+        return "user:" + str(u).strip()[:200]
+    auth = request.headers.get("authorization", "")
+    if auth.strip():
+        return "key:" + hashlib.sha256(auth.strip().encode("utf-8")).hexdigest()[:16]
+    return "anon"
+
+
+def begin_drain(reason: str) -> None:
+    """Cancel in-flight work so shutdown does not wait for a prefill.
+
+    Called from the signal handler.  Sets every active request's cancel event
+    and the library's cooperative prefill flag; uvicorn's graceful shutdown then
+    only waits for the SSE responses to unwind (~50 ms) before the lifespan
+    closes the engine.
+    """
+    STATE.stopping = True
+    STATE.drain_reason = reason
+    eng = STATE.engine
+    if eng is not None:
+        try:
+            eng.cancel()
+        except Exception:
+            log.exception("engine.cancel during drain raised")
+    n = len(STATE.active_cancels)
+    for ev in list(STATE.active_cancels):
+        ev.set()
+    log.warning("drain (%s): cancelled %d in-flight request(s)", reason, n)
+
+
+def _session_total_bytes() -> int:
+    return sum(_est_session_bytes(s.hist_len) for s in STATE.sessions.values())
+
+
+async def _evict_sessions(exclude: Optional[str], active: Optional[set] = None) -> None:
+    """Drop least-recently-used sessions until both caps are satisfied.
+
+    Runs while holding a serving slot.  Sessions with a request in flight are
+    never evicted: the engine may be holding their state in the working set or
+    in a suspended prefill run.
+    """
+    eng = STATE.engine
+    if eng is None or not eng.has_sessions:
+        return
+    active = active or set()
+    while True:
+        total = _session_total_bytes()
+        over_bytes = total > STATE.host_budget_bytes
+        over_count = len(STATE.sessions) >= STATE.max_sessions and exclude not in STATE.sessions
+        if not (over_bytes or over_count):
+            return
+        victims = [k for k in STATE.sessions if k != exclude and k not in active]
+        if not victims:
+            return
+        victim = min(victims, key=lambda k: STATE.sessions[k].last_used)
+        info = STATE.sessions.pop(victim)
+        try:
+            await asyncio.wrap_future(eng.session_destroy(info.handle))
+            STATE.evicted += 1
+            log.info(
+                "evicted session %s (handle %d, hist %d, ~%.1f GiB host)",
+                victim,
+                info.handle,
+                info.hist_len,
+                _est_session_bytes(info.hist_len) / (1 << 30),
+            )
+        except Exception:
+            log.exception("evicting session %s failed", victim)
+
+
 def _norm_stop(stop: Any) -> list[str]:
     if stop is None:
         return []
@@ -290,6 +442,9 @@ class GenerationStream:
         stop: list[str],
         ignore_eos: bool,
         kind: str,
+        session_key: str = "anon",
+        split_reasoning: bool = True,
+        start_in_think: bool = False,
     ) -> None:
         self.request = request
         self.prompt_ids = prompt_ids
@@ -302,13 +457,21 @@ class GenerationStream:
         self.stop = stop
         self.ignore_eos = ignore_eos
         self.kind = kind
+        self.session_key = session_key
         self.meta: Optional[dict] = None
         self.text = ""
+        self.content = ""
+        self.reasoning = ""
+        self.split_reasoning = split_reasoning
+        self._splitter = (
+            ThinkSplitter(start_in_think=start_in_think) if split_reasoning else None
+        )
         self.stop_hit = False
         self.rid = f"{'chatcmpl' if kind == 'chat' else 'cmpl'}-{uuid.uuid4().hex[:24]}"
         self.t_request = time.perf_counter()
 
-    async def __aiter__(self) -> AsyncIterator[str]:
+    async def __aiter__(self) -> AsyncIterator[tuple[str, str]]:
+        """Yield ``("reasoning"|"content", text)`` deltas."""
         loop = asyncio.get_running_loop()
         q: "asyncio.Queue[tuple]" = asyncio.Queue()
         cancel = threading.Event()
@@ -324,33 +487,27 @@ class GenerationStream:
                 pass
 
         eos = () if self.ignore_eos else tuple(_tok().eos_ids)
-        fut = engine.generate(
-            self.prompt_ids,
-            max_tokens=self.max_tokens,
-            temperature=self.temperature,
-            top_p=self.top_p,
-            top_k=self.top_k,
-            repetition_penalty=self.repetition_penalty,
-            seed=self.seed,
-            eos_ids=eos,
-            cancel=cancel,
-            on_token=on_token,
-            on_end=on_end,
-        )
 
         async def watch_disconnect() -> None:
-            """Poll the socket so a mid-stream close cancels within ~50 ms."""
+            """Poll the socket so a mid-stream close cancels within ~50 ms.
+
+            Cancellation reaches the engine twice: the ``cancel`` event stops the
+            decode loop between rounds, and ``soniva_cancel`` aborts an in-flight
+            prefill at the next 256-token chunk boundary.
+            """
             try:
                 while True:
                     await asyncio.sleep(0.05)
                     if await self.request.is_disconnected():
                         cancel.set()
+                        try:
+                            engine.cancel()
+                        except Exception:
+                            log.exception("engine.cancel on disconnect raised")
                         loop.call_soon_threadsafe(q.put_nowait, ("disconnect", None))
                         return
             except asyncio.CancelledError:
                 return
-
-        watcher = asyncio.create_task(watch_disconnect())
 
         detok = _tok().new_stream()
         held = ""
@@ -392,18 +549,65 @@ class GenerationStream:
                 return out
             return ""
 
+        # Admission: bounded queue, then one serving slot.  Queue depth is
+        # checked before waiting, so a swarm of agents gets 429 instead of
+        # unbounded latency.
+        if STATE.stopping:
+            raise HTTPException(
+                503, f"server draining ({STATE.drain_reason}); retry shortly"
+            )
+        if STATE.waiting >= max(1, STATE.max_queue):
+            STATE.rejected += 1
+            raise HTTPException(
+                429,
+                f"queue full: {STATE.waiting} requests waiting "
+                f"(max_queue={STATE.max_queue}); retry with backoff",
+                headers={"Retry-After": "5"},
+            )
+
         STATE.inflight += 1
+        STATE.waiting += 1
+        acquired = False
+        STATE.active_cancels.add(cancel)
+        watcher: Optional[asyncio.Task] = None
+        t_admit = time.perf_counter()
         try:
             sem = STATE.sem
             assert sem is not None
             async with sem:
+                acquired = True
+                queue_wait_ms = (time.perf_counter() - t_admit) * 1e3
+                STATE.waiting -= 1
+                await _evict_sessions(exclude=self.session_key, active=STATE.active_keys)
+                # A client that gave up while queued should not cost a prefill.
+                if await self.request.is_disconnected():
+                    cancelled = True
+                    return
+                watcher = asyncio.create_task(watch_disconnect())
+                STATE.active_keys.add(self.session_key)
+                fut = engine.generate(
+                    self.prompt_ids,
+                    max_tokens=self.max_tokens,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                    top_k=self.top_k,
+                    repetition_penalty=self.repetition_penalty,
+                    seed=self.seed,
+                    eos_ids=eos,
+                    cancel=cancel,
+                    on_token=on_token,
+                    on_end=on_end,
+                    session_key=self.session_key,
+                )
+                self._queue_wait_ms = queue_wait_ms
                 while True:
                     try:
-                        item = await asyncio.wait_for(q.get(), timeout=600.0)
+                        item = await asyncio.wait_for(q.get(), timeout=TOKEN_TIMEOUT)
                     except asyncio.TimeoutError:
-                        log.warning("req %s: no token for 600s, aborting", self.rid)
+                        log.warning("req %s: no token for %.0fs, aborting", self.rid, TOKEN_TIMEOUT)
                         cancelled = True
                         cancel.set()
+                        engine.cancel()
                         break
                     if item[0] == "end":
                         res = item[1]
@@ -414,24 +618,55 @@ class GenerationStream:
                     _, tid, _ts = item
                     out = take(detok.push(tid))
                     if out:
-                        self.text += out
-                        yield out
+                        for kind, piece in self._route(out):
+                            yield kind, piece
                 if res is not None and not cancelled:
                     out = take(detok.flush(), final=True)
                     if out:
-                        self.text += out
-                        yield out
+                        for kind, piece in self._route(out, final=True):
+                            yield kind, piece
         except asyncio.CancelledError:
             cancelled = True
             cancel.set()
+            try:
+                engine.cancel()
+            except Exception:
+                pass
             raise
         finally:
-            watcher.cancel()
+            if watcher is not None:
+                watcher.cancel()
             cancel.set()
+            STATE.active_cancels.discard(cancel)
             STATE.inflight -= 1
+            if not acquired and STATE.waiting > 0:
+                STATE.waiting -= 1
             if cancelled:
                 STATE.cancelled += 1
             self._finish(res, cancelled)
+            STATE.active_keys.discard(self.session_key)
+
+    def _route(self, text: str, final: bool = False) -> list[tuple[str, str]]:
+        """Split ``text`` into typed deltas and accumulate the two streams."""
+        self.text += text
+        if self._splitter is None:
+            if not text:
+                return []
+            self.content += text
+            return [("content", text)]
+        reasoning, content = self._splitter.push(text)
+        if final:
+            fr, fc = self._splitter.flush()
+            reasoning += fr
+            content += fc
+        out: list[tuple[str, str]] = []
+        if reasoning:
+            self.reasoning += reasoning
+            out.append(("reasoning", reasoning))
+        if content:
+            self.content += content
+            out.append(("content", content))
+        return out
 
     def _finish(self, res, cancelled: bool) -> None:
         prompt_tokens = len(self.prompt_ids)
@@ -465,17 +700,30 @@ class GenerationStream:
             "id": self.rid,
             "kind": self.kind,
             "model": STATE.model_id,
+            "user_id": self.session_key,
+            "session": res.session if res is not None else None,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion,
             "finish_reason": finish,
             "cancelled": cancelled,
+            "cache_hit_tokens": res.reused_tokens if res is not None else 0,
+            "prefill_delta_tokens": (
+                res.prefill_delta_tokens if res is not None else prompt_tokens
+            ),
+            "swap_ms": round(res.swap_ms, 3) if res is not None else 0.0,
+            "session_kv_bytes": res.session_kv_bytes if res is not None else 0,
+            "session_fixed_bytes": res.session_fixed_bytes if res is not None else 0,
             "ttft_ms": res.ttft_ms if res is not None else None,
             "queue_ms": res.queue_ms if res is not None else None,
+            "queue_wait_ms": round(getattr(self, "_queue_wait_ms", 0.0), 3),
             "prefill_ms": res.prefill_ms if res is not None else None,
             "rounds": rounds,
             "tokens_per_round": round(tokens_per_round, 3),
             "accepted_per_round": round(accepted_per_round, 3),
             "accept_hist": accept_hist,
+            "split_reasoning": self.split_reasoning,
+            "reasoning_chars": len(self.reasoning),
+            "content_chars": len(self.content),
             "round_p50_ms": _pct(round_ms, 0.50),
             "round_p90_ms": _pct(round_ms, 0.90),
             "round_p99_ms": _pct(round_ms, 0.99),
@@ -483,6 +731,7 @@ class GenerationStream:
             "itl_p90_ms": _pct(itl, 0.90),
             "itl_p99_ms": _pct(itl, 0.99),
             "decode_tok_s": (completion / decode_s) if decode_s > 0 else 0.0,
+            "tok_s": (completion / decode_s) if decode_s > 0 else 0.0,
             "stream_tok_s": ((completion - 1) / decode_s) if decode_s > 0 and completion > 1 else 0.0,
             "wall_ms": (time.perf_counter() - self.t_request) * 1e3,
             "temperature": self.temperature,
@@ -494,17 +743,35 @@ class GenerationStream:
             "token_ids": list(res.token_ids) if res is not None else [],
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
+        # Track the session's footprint for LRU eviction.  hist_len is what the
+        # engine will hold after this turn: reused prefix + new prefill + output.
+        if res is not None and res.session is not None and not cancelled:
+            hist_len = res.reused_tokens + res.prefill_delta_tokens + completion
+            info = STATE.sessions.get(self.session_key)
+            if info is None or info.handle != res.session:
+                info = SessionInfo(handle=res.session)
+                STATE.sessions[self.session_key] = info
+            info.hist_len = hist_len
+            info.last_used = time.monotonic()
+            info.swaps += 1 if res.swap else 0
+            self.meta["session_hist_tokens"] = hist_len
+            self.meta["session_host_bytes"] = _est_session_bytes(hist_len)
         STATE.served += 1
         METRICS.write(self.meta)
         log.info(
-            "req %s %s prompt=%d gen=%d finish=%s ttft=%.1fms rounds=%d "
-            "tok/round=%.2f round_p50=%.2fms per-token=%.2fms decode=%.1ftok/s wall=%.0fms",
+            "req %s %s user=%s prompt=%d gen=%d finish=%s ttft=%.1fms "
+            "cache=%d delta=%d swap=%.1fms rounds=%d tok/round=%.2f "
+            "round_p50=%.2fms per-token=%.2fms decode=%.1ftok/s wall=%.0fms",
             self.rid,
             self.kind,
+            self.session_key,
             prompt_tokens,
             completion,
             finish,
             self.meta["ttft_ms"] or 0.0,
+            self.meta["cache_hit_tokens"],
+            self.meta["prefill_delta_tokens"],
+            self.meta["swap_ms"],
             rounds,
             tokens_per_round,
             self.meta["round_p50_ms"],
@@ -532,7 +799,7 @@ def _chunk(
         "object": object_,
         "created": created,
         "model": model,
-        "system_fingerprint": "soniva-m3",
+        "system_fingerprint": "soniva-m4",
         "choices": [{"index": index, "delta": delta, "logprobs": None, "finish_reason": finish}],
     }
 
@@ -547,12 +814,29 @@ def _load() -> None:
     STATE.model_id = os.environ.get("SONIVA_MODEL_ID") or os.path.basename(
         os.path.normpath(model_dir)
     )
+    STATE.max_queue = int(os.environ.get("SONIVA_MAX_QUEUE", "32"))
+    STATE.max_sessions = int(os.environ.get("SONIVA_MAX_SESSIONS", "8"))
+    STATE.max_concurrent = max(1, int(os.environ.get("SONIVA_MAX_CONCURRENT", "4")))
+    kv_gb = float(os.environ.get("SONIVA_KV_POOL_GB", "5.0"))
+    # The library reads this at init, so it must be set before SonivaEngine().
+    os.environ["SONIVA_KV_POOL_GB"] = str(kv_gb)
+    # The library budget is per card; the server accounts node-wide (all ranks).
+    STATE.host_budget_bytes = int(kv_gb * (1 << 30)) * _SESS_RANKS
     STATE.started = time.time()
     log.info("loading tokenizer from %s", model_dir)
     STATE.tokenizer = SonivaTokenizer(model_dir)
     log.info("loading engine (max_ctx=%d)", max_ctx)
     STATE.engine = SonivaEngine(model_dir, max_ctx=max_ctx, lib_path=lib)
-    STATE.sem = asyncio.Semaphore(1)
+    STATE.sem = asyncio.Semaphore(STATE.max_concurrent)
+    log.info(
+        "session policy: max_sessions=%d max_queue=%d max_concurrent=%d "
+        "kv_pool=%.1f GiB sessions=%s",
+        STATE.max_sessions,
+        STATE.max_queue,
+        STATE.max_concurrent,
+        kv_gb,
+        STATE.engine.has_sessions,
+    )
 
 
 @asynccontextmanager
@@ -561,10 +845,14 @@ async def lifespan(app: FastAPI):
     log.info("serving %s on %s", STATE.model_id, _eng().version)
     yield
     if STATE.engine is not None:
+        # close() cancels any in-flight prefill before joining the engine thread,
+        # so the process does not exit while the working set is still held.
+        t0 = time.perf_counter()
         STATE.engine.close()
+        log.info("engine closed in %.1fs", time.perf_counter() - t0)
 
 
-app = FastAPI(title="soniva-infer", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="soniva-infer", version="0.2.0", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -597,6 +885,7 @@ async def _require_api_key(request: Request, call_next):
 @app.get("/health")
 async def health() -> dict:
     eng = STATE.engine
+    sess_host = _session_total_bytes()
     return {
         "status": "ok" if eng is not None else "loading",
         "model": STATE.model_id,
@@ -608,8 +897,23 @@ async def health() -> dict:
         },
         "uptime_s": round(time.time() - STATE.started, 1) if STATE.started else 0.0,
         "inflight": STATE.inflight,
+        "waiting": STATE.waiting,
+        "max_concurrent": STATE.max_concurrent,
+        "active_jobs": eng.active_jobs if eng else 0,
+        "kv_pool": eng.pool_stats() if eng else None,
         "served": STATE.served,
         "cancelled": STATE.cancelled,
+        "rejected": STATE.rejected,
+        "evicted": STATE.evicted,
+        "sessions": {
+            "count": len(STATE.sessions),
+            "max": STATE.max_sessions,
+            "host_bytes": sess_host,
+            "host_budget_bytes": STATE.host_budget_bytes,
+            "max_queue": STATE.max_queue,
+            "users": sorted(STATE.sessions)[:32],
+        },
+        "draining": STATE.stopping,
         "auth_required": API_KEY is not None,
         "debug": DEBUG,
     }
@@ -630,6 +934,24 @@ async def models() -> dict:
     }
 
 
+def _template_args(body) -> tuple[bool, dict]:
+    """Resolve ``enable_thinking`` once and strip the duplicate from kwargs.
+
+    ``render_chat`` takes ``enable_thinking`` explicitly, so passing it again
+    through ``chat_template_kwargs`` raises ``TypeError: got multiple values for
+    keyword argument`` and surfaced as HTTP 500. Precedence: the top-level
+    ``enable_thinking`` field, then the kwargs copy, then the default (True).
+    """
+    kwargs = dict(body.chat_template_kwargs or {})
+    kwargs.pop("add_generation_prompt", None)
+    kw_thinking = kwargs.pop("enable_thinking", None)
+    if body.enable_thinking is None:
+        enable_thinking = True if kw_thinking is None else bool(kw_thinking)
+    else:
+        enable_thinking = body.enable_thinking
+    return enable_thinking, kwargs
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(body: ChatCompletionRequest, request: Request):
     if body.n and body.n > 1:
@@ -637,9 +959,10 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
     if not body.messages:
         raise HTTPException(400, "messages must not be empty")
 
-    enable_thinking = True if body.enable_thinking is None else body.enable_thinking
-    kwargs = dict(body.chat_template_kwargs or {})
-    kwargs.pop("add_generation_prompt", None)
+    enable_thinking, kwargs = _template_args(body)
+    split_reasoning = DEFAULT_SPLIT_REASONING
+    if body.soniva is not None and body.soniva.get("split_reasoning") is not None:
+        split_reasoning = bool(body.soniva["split_reasoning"])
     try:
         text = _tok().render_chat(
             [m.model_dump(exclude_none=True) for m in body.messages],
@@ -653,6 +976,9 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
 
     prompt_ids = _tok().encode(text, add_special_tokens=False)
     _validate_prompt_ids(prompt_ids)
+    # The template's generation prompt ends with ``<think>`` when thinking is on,
+    # so the model's stream starts inside the block and only emits ``</think>``.
+    start_in_think = bool(enable_thinking) and prompt_opens_think(text)
     max_tokens = _max_tokens(body, len(prompt_ids))
     temperature, top_p, top_k, rep = _sampling(body)
     stop = _norm_stop(body.stop)
@@ -670,15 +996,21 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         stop=stop,
         ignore_eos=body.ignore_eos,
         kind="chat",
+        session_key=_user_key(request, body),
+        split_reasoning=split_reasoning,
+        start_in_think=start_in_think,
     )
 
     if not body.stream:
         async for _ in gen:
             pass
         meta = gen.meta or {}
+        message = {"role": "assistant", "content": gen.content}
+        if gen.reasoning:
+            message["reasoning_content"] = gen.reasoning
         choice = {
             "index": 0,
-            "message": {"role": "assistant", "content": gen.text},
+            "message": message,
             "finish_reason": meta.get("finish_reason", "stop"),
         }
         if body.soniva and body.soniva.get("return_token_ids"):
@@ -688,7 +1020,7 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
             "object": "chat.completion",
             "created": int(time.time()),
             "model": STATE.model_id,
-            "system_fingerprint": "soniva-m3",
+            "system_fingerprint": "soniva-m4",
             "choices": [choice],
             "usage": _usage(meta.get("prompt_tokens", 0), meta.get("completion_tokens", 0)),
         }
@@ -701,8 +1033,11 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         yield _sse(
             _chunk(rid, created, model, {"role": "assistant", "content": ""})
         )
-        async for delta in gen:
-            yield _sse(_chunk(rid, created, model, {"content": delta}))
+        async for kind, delta in gen:
+            if kind == "reasoning":
+                yield _sse(_chunk(rid, created, model, {"reasoning_content": delta}))
+            else:
+                yield _sse(_chunk(rid, created, model, {"content": delta}))
         meta = gen.meta or {}
         final = _chunk(
             rid, created, model, {}, finish=meta.get("finish_reason", "stop")
@@ -768,6 +1103,8 @@ async def completions(body: CompletionRequest, request: Request):
         stop=stop,
         ignore_eos=body.ignore_eos,
         kind="completion",
+        session_key=_user_key(request, body),
+        split_reasoning=False,  # raw completions keep the text verbatim
     )
 
     if not body.stream:
@@ -807,7 +1144,7 @@ async def completions(body: CompletionRequest, request: Request):
                     ],
                 }
             )
-        async for delta in gen:
+        async for _kind, delta in gen:
             yield _sse(
                 {
                     "id": rid,
@@ -857,3 +1194,24 @@ if DEBUG:
     async def debug_last() -> dict:
         """Last request metrics (token ids, ITL distribution); `--debug` only."""
         return {"last": METRICS.last}
+
+    @app.get("/debug/sessions")
+    async def debug_sessions() -> dict:
+        """Per-user session state as the library sees it; `--debug` only.
+
+        The server tracks hist_len analytically; this reads the engine's own
+        counters (pos, hist_len, host bytes, swaps, allocation time), which is
+        where a prefix-reuse bug shows up.
+        """
+        eng = STATE.engine
+        if eng is None or not eng.has_sessions:
+            return {"sessions": [], "note": "library has no session API"}
+        out = []
+        for key, info in sorted(STATE.sessions.items()):
+            try:
+                st = await asyncio.wrap_future(eng.session_stats(info.handle))
+            except Exception as exc:  # stale handle after eviction
+                st = {"error": str(exc)}
+            out.append({"user": key, "handle": info.handle,
+                        "server_hist_len": info.hist_len, **st})
+        return {"sessions": out, "total_host_bytes": _session_total_bytes()}

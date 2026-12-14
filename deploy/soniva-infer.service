@@ -1,0 +1,49 @@
+[Unit]
+Description=soniva-infer OpenAI-compatible server (Qwen3.8-Flash-Next, 4x Radeon AI PRO R9700)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust User / paths to your install. The defaults assume the layout in README
+# §Quickstart: the venv at /opt/soniva/venv, the checkpoint at /models.
+User=soniva
+Group=video
+WorkingDirectory=/opt/soniva/soniva-infer
+EnvironmentFile=/etc/soniva-infer.env
+
+# The engine holds ~25 GiB/card across 4 cards; never run two instances.
+ExecStart=/opt/soniva/venv/bin/soniva-infer serve \
+    --model-dir /models/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4 \
+    --lib /opt/soniva/lib/libsoniva_infer.so \
+    --host 127.0.0.1 --port 8000 \
+    --max-ctx 262144 \
+    --served-model-name Qwen3.8-Flash-Next-FP8-W4G32-RDNA4 \
+    --max-queue 32 \
+    --max-sessions 8 \
+    --max-concurrent 8 \
+    --kv-pool-gb 5.0 \
+    --metrics /var/log/soniva/serve.jsonl
+
+# SIGTERM drains: the server cancels in-flight prefills, joins the engine thread
+# and only then exits, so a restart never inherits a working set still mapped by
+# a dying prefill (that failure mode made a v0.1 restart die with HIP OOM).
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=120
+
+# Model load is ~115 s; do not declare the unit failed before it can answer.
+Restart=on-failure
+RestartSec=15
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+# Modest hardening: the service needs /dev/kfd and /dev/dri, nothing else.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/log/soniva
+
+[Install]
+WantedBy=multi-user.target

@@ -1,6 +1,11 @@
 // ============================================================================
 // soniva-infer M1 — chunked prefill body. Inserted inside soniva_setup() by
 // src/make_libsoniva.py, replacing the engine's prefill + generation loop.
+//
+// v0.2: one graph-captured VRAM working set + per-session state in pinned host
+// RAM.  A session is offloaded to host on bind-out and restored on bind-in; the
+// variable part is copied at `0..pos` only, so a swap costs ~13 KiB/token/rank
+// instead of the whole ctx window.
 // ============================================================================
 
   // ---------------------------------------------------------------- chunk state
@@ -17,7 +22,10 @@
     int *lids, *lk, *ids; float *lrw;
     int *cnt, *num, *off, *items;
     float *part;
+    // baseline score buffers (sized for short prompts); *_cur point at either
+    // these or a transient allocation for a long prompt, freed after the prefill.
     float *S; __hip_bfloat16 *P; int slen;
+    float *S_cur; __hip_bfloat16 *P_cur; int slen_cur;
     float *ar_in; float4 *ar_recv; int *ar_flag, *ar_ctr;
     float4 **d_peer_recv; int **d_peer_flag;
     float *gemm_f32;      // f32 output of a dense GEMM (la_out / fa_o)
@@ -80,6 +88,7 @@
       b.part = (float *)dev_alloc(PART_BYTES);
       b.gemm_f32 = (float *)dev_alloc((size_t)CPMAX * HID * 4);
       b.S = nullptr; b.P = nullptr; b.slen = 0;
+      b.S_cur = nullptr; b.P_cur = nullptr; b.slen_cur = 0;
       // chunk AllReduce: double-buffered recv [2][TP][nvec] float4
       const size_t nvec = (size_t)CPMAX * HID / 4;
       b.ar_in = (float *)dev_alloc(nvec * 16);
@@ -107,6 +116,28 @@
   if (const char *dd2 = getenv("SNVDMP")) g_snvdmp = dd2;
   g_snvtime = getenv("SNVTIME") != nullptr;
   chunk_alloc();
+
+  // Score/P buffer: one static allocation sized for the common prompt range
+  // (SONIVA_SCORE_CACHE_TOKENS, default 16384 = 151 MB/rank). v0.1 grew this to
+  // the prompt length and kept it until restart (2.21 GiB/card after a 258K
+  // prefill). v0.2 caps the resident size: prompts above the cap get a transient
+  // allocation that is freed at the end of the prefill, so VRAM returns to a
+  // bounded baseline. The cap is what makes a cached turn at 16K cost no
+  // allocation at all (measured: a transient alloc+free of 85 MB/rank added
+  // ~200 ms to a 23-token delta prefill).
+  int SCORE_TOK = 16384;
+  if (const char *e = getenv("SONIVA_SCORE_CACHE_TOKENS")) SCORE_TOK = atoi(e);
+  SCORE_TOK = std::max(8192, std::min(ctx, SCORE_TOK));
+  for (int d = 0; d < TP; ++d) {
+    HIP_CHECK(hipSetDevice(d));
+    cb[d].S = (float *)dev_alloc((size_t)NQ_L * CPMAX * SCORE_TOK * 4);
+    cb[d].P = (__hip_bfloat16 *)dev_alloc((size_t)NQ_L * CPMAX * SCORE_TOK * 2);
+    cb[d].slen = SCORE_TOK;
+    cb[d].S_cur = cb[d].S; cb[d].P_cur = cb[d].P; cb[d].slen_cur = SCORE_TOK;
+  }
+  HIP_CHECK(hipSetDevice(0));
+  fprintf(stderr, "score buffers: %d tokens/rank (%.0f MB/rank); above that, transient\n",
+          SCORE_TOK, (double)SCORE_TOK * NQ_L * CPMAX * 6.0 / 1e6);
 
   // split-K choice: fill the 64 CU on small-N shapes, 1 otherwise
   auto pick_sk = [](int Np, int K) {
@@ -268,9 +299,9 @@
       snv::snv_rope2_kv_c<<<dim3(3, 1, C), 128, 0, st>>>(b.qg, b.qk, kv_k[d][l], kv_v[d][l], b.vv, C, base, ctx);
       const int kvlen = base + C;
       const int ntiles = (C + 63) / 64;
-      snv::snv_attn_scores_c<<<dim3(ntiles, NQ_L), 128, 0, st>>>(b.qg, kv_k[d][l], b.S, C, kvlen, b.slen, 0);
-      snv::snv_attn_softmax_c<<<dim3(1, NQ_L, C), 256, 0, st>>>(b.S, b.P, C, b.slen, base, kvlen);
-      snv::snv_attn_pv_c<<<dim3(ntiles, NQ_L, 4), 512, 0, st>>>(b.P, kv_v[d][l], b.qg, b.attn_bf, C, b.slen, kvlen, 0);
+      snv::snv_attn_scores_c<<<dim3(ntiles, NQ_L), 128, 0, st>>>(b.qg, kv_k[d][l], b.S_cur, C, kvlen, b.slen_cur, 0);
+      snv::snv_attn_softmax_c<<<dim3(1, NQ_L, C), 256, 0, st>>>(b.S_cur, b.P_cur, C, b.slen_cur, base, kvlen);
+      snv::snv_attn_pv_c<<<dim3(ntiles, NQ_L, 4), 512, 0, st>>>(b.P_cur, kv_v[d][l], b.qg, b.attn_bf, C, b.slen_cur, kvlen, 0);
       gemm_fp8(d, lw.q_fa_o, HID, HDK, b.attn_bf, nullptr, b.attn_f32);
     DBG("attn");
     }
@@ -357,80 +388,151 @@
     // design and are never reset.
   };
 
-  auto prefill_chunk = [&](const int32_t *ids, int n) -> int {
-    static std::vector<uint8_t> hple;
-    std::vector<int32_t> hv((size_t)n);
-    for (int i = 0; i < n; ++i) hv[i] = ids[i];
-    // score / P buffers sized to the prompt. Allocate once for the common range
-    // (min(ctx, 8192)) so a short request followed by a longer one does not hit
-    // the mid-serving realloc path (which faults after decode history; see PLAN).
-    const int need = std::min(ctx, ((n + SNV_CMAX - 1) / SNV_CMAX) * SNV_CMAX);
-    const int slen = std::max(need, std::min(ctx, 8192));
+  // ------------------------------------------------------ resumable prefill runs
+  // v0.2b: each session's prefill is a resumable run, so a long prompt can be
+  // suspended while another session's run advances or another session decodes.
+  // A short request therefore gets its first token without waiting for a 91K
+  // prefill to finish.  All runs share one score buffer sized to the largest
+  // prompt among them (the S/P content is per-chunk scratch; only the stride has
+  // to persist), so a suspended run costs no VRAM beyond its own KV.
+  struct PrefillRun {
+    std::vector<int32_t> ids;
+    std::vector<uint8_t> hple;
+    int n = 0, base = 0, last = 0, slen = 0;
+  };
+  std::map<int, PrefillRun> g_runs;
+  int g_score_slen = SCORE_TOK;
+  float *g_S_tmp[TP] = {nullptr, nullptr, nullptr, nullptr};
+  __hip_bfloat16 *g_P_tmp[TP] = {nullptr, nullptr, nullptr, nullptr};
+
+  auto score_ensure = [&](int slen) {
+    if (slen <= g_score_slen) return;
     for (int d = 0; d < TP; ++d) {
-      ChunkBuf &b = cb[d];
-      if (b.slen < slen) {
-        HIP_CHECK(hipSetDevice(d));
-        if (b.S) { HIP_CHECK(hipFree(b.S)); HIP_CHECK(hipFree(b.P)); }
-        b.S = (float *)dev_alloc((size_t)NQ_L * CPMAX * slen * 4);
-        b.P = (__hip_bfloat16 *)dev_alloc((size_t)NQ_L * CPMAX * slen * 2);
-        b.slen = slen;
+      HIP_CHECK(hipSetDevice(d));
+      if (g_S_tmp[d]) {
+        HIP_CHECK(hipStreamSynchronize(g_ar[d].stream));
+        HIP_CHECK(hipFree(g_S_tmp[d]));
+        HIP_CHECK(hipFree(g_P_tmp[d]));
       }
+      g_S_tmp[d] = (float *)dev_alloc((size_t)NQ_L * CPMAX * slen * 4);
+      g_P_tmp[d] = (__hip_bfloat16 *)dev_alloc((size_t)NQ_L * CPMAX * slen * 2);
+      cb[d].S_cur = g_S_tmp[d]; cb[d].P_cur = g_P_tmp[d]; cb[d].slen_cur = slen;
     }
     HIP_CHECK(hipSetDevice(0));
-    int epoch = g_snv_epoch + 1;
-    int last = 0;
-    for (int base = 0; base < n; base += SNV_CMAX) {
-      chunk_C = std::min(SNV_CMAX, n - base);
-      const int C = chunk_C;
-      hple.resize((size_t)C * PLE_HEADS * PLE_DIM);
-      for (int t = 0; t < C; ++t) {
-        std::vector<int64_t> pid = ple_ids(base + t);
-        for (int h = 0; h < PLE_HEADS; ++h) {
-          const int64_t row = pid[h], shard = row / PLE_ROWS, rowoff = row % PLE_ROWS;
-          memcpy(&hple[((size_t)t * PLE_HEADS + h) * PLE_DIM],
-                 ple + (size_t)shard * PLE_ROWS * PLE_DIM + (size_t)rowoff * PLE_DIM, PLE_DIM);
-        }
-      }
-      int pos_base = base;
-      std::thread th[TP];
-      for (int d = 0; d < TP; ++d)
-        th[d] = std::thread([&, d]() {
-          HIP_CHECK(hipSetDevice(d));
-          const hipStream_t st = g_ar[d].stream;
-          HIP_CHECK(hipMemcpyAsync(cb[d].ids, hv.data() + base, C * 4, hipMemcpyHostToDevice, st));
-          HIP_CHECK(hipMemcpyAsync(cb[d].ple_fp8, hple.data(), (size_t)C * PLE_HEADS * PLE_DIM, hipMemcpyHostToDevice, st));
-          HIP_CHECK(hipMemcpyAsync(d_pos[d], &pos_base, 4, hipMemcpyHostToDevice, st));
-          HIP_CHECK(hipMemsetAsync(cb[d].prev_block, 0, (size_t)C * HID * 2, st));
-          HIP_CHECK(hipMemsetAsync(cb[d].prev_inj, 0, (size_t)C * 4 * 2, st));
-          snv::snv_embed_c<<<dim3(HID / 128, C), 128, 0, st>>>(embed[d], cb[d].ids, cb[d].hidden, C);
-          if (!g_snvdmp.empty() && d == 0) { std::vector<__hip_bfloat16> hh(HCH); HIP_CHECK(hipStreamSynchronize(st)); HIP_CHECK(hipMemcpy(hh.data(), cb[d].hidden, HCH * 2, hipMemcpyDeviceToHost)); char pp[512]; snprintf(pp, sizeof(pp), "%s/row0_embed.bin", g_snvdmp.c_str()); FILE *ff = fopen(pp, "wb"); if (ff) { fwrite(hh.data(), 2, HCH, ff); fclose(ff); } }
-          for (int l = 0; l < NLAYERS; ++l) enqueue_chunk_layer(d, l, base, epoch + 2 * l);
-          // tail on the last row only
-          HIP_CHECK(hipMemcpyAsync(scr[d].hidden, cb[d].hidden + (size_t)(C - 1) * HCH, HCH * 2, hipMemcpyDeviceToDevice, st));
-          HIP_CHECK(hipMemcpyAsync(scr[d].prev_block, cb[d].prev_block + (size_t)(C - 1) * HID, HID * 2, hipMemcpyDeviceToDevice, st));
-          HIP_CHECK(hipMemcpyAsync(scr[d].prev_inj, cb[d].prev_inj + (size_t)(C - 1) * 4, 4 * 2, hipMemcpyDeviceToDevice, st));
-          enqueue_tail(d, base + C - 1);
-        });
-      for (int d = 0; d < TP; ++d) th[d].join();
-      for (int d = 0; d < TP; ++d) {
-        HIP_CHECK(hipSetDevice(d));
-        HIP_CHECK(hipStreamSynchronize(g_ar[d].stream));
-      }
-      epoch += 2 * NLAYERS;
-      // cross-rank argmax of the last position
-      HIP_CHECK(hipSetDevice(0));
-      int best = 0; float bestv = -INFINITY;
-      for (int dd = 0; dd < TP; ++dd) {
-        HIP_CHECK(hipSetDevice(dd));
-        int id = 0; float v = 0.f;
-        HIP_CHECK(hipMemcpy(&id, d_best_id[dd], 4, hipMemcpyDeviceToHost));
-        HIP_CHECK(hipMemcpy(&v, d_best_val[dd], 4, hipMemcpyDeviceToHost));
-        if (v > bestv || (v == bestv && id < best)) { bestv = v; best = id; }
-      }
-      HIP_CHECK(hipSetDevice(0));
-      last = best;
+    g_score_slen = slen;
+  };
+
+  auto score_release = [&]() {
+    for (int d = 0; d < TP; ++d) {
+      cb[d].S_cur = cb[d].S; cb[d].P_cur = cb[d].P; cb[d].slen_cur = SCORE_TOK;
     }
-    g_snv_epoch = epoch;  // keep the peer flags strictly increasing across calls
+    if (g_score_slen <= SCORE_TOK) return;
+    if (getenv("SONIVA_SCORE_KEEP")) return;
+    for (int d = 0; d < TP; ++d) {
+      HIP_CHECK(hipSetDevice(d));
+      HIP_CHECK(hipStreamSynchronize(g_ar[d].stream));
+      HIP_CHECK(hipFree(g_S_tmp[d]));
+      HIP_CHECK(hipFree(g_P_tmp[d]));
+      g_S_tmp[d] = nullptr; g_P_tmp[d] = nullptr;
+    }
+    HIP_CHECK(hipSetDevice(0));
+    g_score_slen = SCORE_TOK;
+  };
+
+  // Start (or restart) session `h`'s run over `ids`, prefilling from `base0`.
+  auto prun_begin = [&](int h, const int32_t *ids, int n, int base0) {
+    PrefillRun &r = g_runs[h];
+    r.ids.assign(ids, ids + n);
+    r.n = n; r.base = base0; r.last = 0;
+    const int need = std::min(ctx, ((n + SNV_CMAX - 1) / SNV_CMAX) * SNV_CMAX);
+    r.slen = std::max(need, SCORE_TOK);
+    score_ensure(r.slen);
+  };
+
+  // Advance session `h`'s run by at most `budget` tokens (one chunk, capped at
+  // SNV_CMAX).  The AllReduce epoch is taken from the global counter, so it stays
+  // strictly increasing even when runs interleave.
+  auto prun_step = [&](int h, int budget) -> int {
+    auto it = g_runs.find(h);
+    if (it == g_runs.end()) return SONIVA_E_NO_PREFILL;
+    PrefillRun &r = it->second;
+    if (r.base >= r.n) return 0;
+    if (g_cancel_req.load(std::memory_order_relaxed)) return SONIVA_E_CANCELLED;
+    const int C = std::min(std::min(SNV_CMAX, budget), r.n - r.base);
+    const int base = r.base;
+    const int epoch = g_snv_epoch + 1;
+    chunk_C = C;
+    r.hple.resize((size_t)C * PLE_HEADS * PLE_DIM);
+    for (int t = 0; t < C; ++t) {
+      std::vector<int64_t> pid = ple_ids(base + t);
+      for (int hh = 0; hh < PLE_HEADS; ++hh) {
+        const int64_t row = pid[hh], shard = row / PLE_ROWS, rowoff = row % PLE_ROWS;
+        memcpy(&r.hple[((size_t)t * PLE_HEADS + hh) * PLE_DIM],
+               ple + (size_t)shard * PLE_ROWS * PLE_DIM + (size_t)rowoff * PLE_DIM, PLE_DIM);
+      }
+    }
+    int pos_base = base;
+    std::thread th[TP];
+    for (int d = 0; d < TP; ++d)
+      th[d] = std::thread([&, d]() {
+        HIP_CHECK(hipSetDevice(d));
+        const hipStream_t st = g_ar[d].stream;
+        HIP_CHECK(hipMemcpyAsync(cb[d].ids, r.ids.data() + base, C * 4, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(cb[d].ple_fp8, r.hple.data(), (size_t)C * PLE_HEADS * PLE_DIM, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(d_pos[d], &pos_base, 4, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemsetAsync(cb[d].prev_block, 0, (size_t)C * HID * 2, st));
+        HIP_CHECK(hipMemsetAsync(cb[d].prev_inj, 0, (size_t)C * 4 * 2, st));
+        snv::snv_embed_c<<<dim3(HID / 128, C), 128, 0, st>>>(embed[d], cb[d].ids, cb[d].hidden, C);
+        if (!g_snvdmp.empty() && d == 0) { std::vector<__hip_bfloat16> hh(HCH); HIP_CHECK(hipStreamSynchronize(st)); HIP_CHECK(hipMemcpy(hh.data(), cb[d].hidden, HCH * 2, hipMemcpyDeviceToHost)); char pp[512]; snprintf(pp, sizeof(pp), "%s/row0_embed.bin", g_snvdmp.c_str()); FILE *ff = fopen(pp, "wb"); if (ff) { fwrite(hh.data(), 2, HCH, ff); fclose(ff); } }
+        for (int l = 0; l < NLAYERS; ++l) enqueue_chunk_layer(d, l, base, epoch + 2 * l);
+        // tail on the last row only
+        HIP_CHECK(hipMemcpyAsync(scr[d].hidden, cb[d].hidden + (size_t)(C - 1) * HCH, HCH * 2, hipMemcpyDeviceToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(scr[d].prev_block, cb[d].prev_block + (size_t)(C - 1) * HID, HID * 2, hipMemcpyDeviceToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(scr[d].prev_inj, cb[d].prev_inj + (size_t)(C - 1) * 4, 4 * 2, hipMemcpyDeviceToDevice, st));
+        enqueue_tail(d, base + C - 1);
+      });
+    for (int d = 0; d < TP; ++d) th[d].join();
+    for (int d = 0; d < TP; ++d) {
+      HIP_CHECK(hipSetDevice(d));
+      HIP_CHECK(hipStreamSynchronize(g_ar[d].stream));
+    }
+    // cross-rank argmax of the last position
+    HIP_CHECK(hipSetDevice(0));
+    int best = 0; float bestv = -INFINITY;
+    for (int dd = 0; dd < TP; ++dd) {
+      HIP_CHECK(hipSetDevice(dd));
+      int id = 0; float v = 0.f;
+      HIP_CHECK(hipMemcpy(&id, d_best_id[dd], 4, hipMemcpyDeviceToHost));
+      HIP_CHECK(hipMemcpy(&v, d_best_val[dd], 4, hipMemcpyDeviceToHost));
+      if (v > bestv || (v == bestv && id < best)) { bestv = v; best = id; }
+    }
+    HIP_CHECK(hipSetDevice(0));
+    r.base += C;
+    g_snv_epoch = epoch + 2 * NLAYERS;   // peer flags stay strictly increasing
+    r.last = best;
+    return 0;
+  };
+
+  auto prun_end = [&](int h) {
+    g_runs.erase(h);
+    if (g_runs.empty()) score_release();
+  };
+
+  // Blocking prefill: begin, run to completion, end.  Returns the pending token.
+  auto prefill_chunk = [&](const int32_t *ids, int n, int base0) -> int {
+    const int h = g_hot;
+    prun_begin(h, ids, n, base0);
+    int rc = 0;
+    int last = 0;
+    for (;;) {
+      auto it = g_runs.find(h);
+      if (it == g_runs.end() || it->second.base >= it->second.n) break;
+      rc = prun_step(h, SNV_CMAX);
+      if (rc != 0) break;
+      last = it->second.last;
+    }
+    if (rc == SONIVA_E_CANCELLED) g_rc = rc;
+    prun_end(h);
     if (g_snvtime) {
       int arfail = 0;
       HIP_CHECK(hipSetDevice(0));
@@ -439,6 +541,304 @@
       for (auto &kv : g_tprof) fprintf(stderr, "PROF %-14s %9.1f ms\n", kv.first.c_str(), kv.second);
     }
     return last;
+  };
+
+  // -------------------------------------------------------- v0.2b FP8 KV pool
+  // Per-session state lives in VRAM, not pinned host RAM.
+  //
+  //   * KV (12 full-attn layers x K,V, plus the MTP drafter's K,V = 26 tensors)
+  //     is stored as E4M3 with one fp32 scale per (token, tensor) row, in a
+  //     lazily grown per-session device region.  The decode path is the locked
+  //     engine's bf16 attention (`attn_splitk` reads uint16 pairs and the GV/GC
+  //     graphs bake its pointers), so the pool is a *storage* format: bind-out
+  //     quantises the working set into the session region and bind-in
+  //     dequantises it back.  Both are D2D kernels, so a swap no longer crosses
+  //     PCIe — that is what makes interleaving 3-4 sessions cheap.
+  //   * the fixed GDN/PLE/residual state (143.6 MB/rank) is a per-session device
+  //     block copied D2D.
+  //
+  // Capacity is `SONIVA_KV_POOL_GB` GiB/card (default 5.0); regions double from
+  // 8192 tokens, so idle VRAM is unchanged until sessions actually grow.
+  std::vector<int> fa_layers, la_layers;
+  for (int l = 0; l < NLAYERS; ++l) {
+    if (layers[0][l].linear) la_layers.push_back(l); else fa_layers.push_back(l);
+  }
+  const size_t LA_STATE_B = (size_t)5 * NV_L * DV * DK * 4;   // 3,932,160
+  const size_t LA_XR_B = (size_t)8 * LA_K * 2;                // 40,960
+  const size_t PLE_B = (size_t)14 * HCH * 2;                  // 286,720
+  const size_t RESID_B = (size_t)HCH * 2;                     // 20,480
+  const size_t PB_B = (size_t)HID * 2;                        // 5,120
+  const size_t PI_B = (size_t)4 * 2;                          // 8
+  const size_t FIXED_B = la_layers.size() * (LA_STATE_B + LA_XR_B)
+                       + 2 * PLE_B + RESID_B + PB_B + PI_B;
+  const int NKVT = 2 * (int)fa_layers.size() + 2;             // 26
+  const size_t KVROW8_B = (size_t)HD + 4;                     // fp8 payload + fp32 scale
+  const size_t KVTOK8_B = (size_t)NKVT * KVROW8_B;            // 6,760 B/token/rank
+  int g_pool_kv_tok = std::min(ctx, 8192);                    // first bucket
+  g_pool_budget = (size_t)5 << 30;
+  if (const char *e = getenv("SONIVA_KV_POOL_GB"))
+    g_pool_budget = (size_t)(atof(e) * (double)(1 << 30));
+  g_pool_committed = 0;
+  g_pool_tokens = 0;
+  fprintf(stderr,
+          "kv pool: %.2f GiB/card budget, %.0f B/token/rank (%d tensors), "
+          "fixed %.1f MB/session/rank\n",
+          (double)g_pool_budget / (double)(1 << 30), (double)KVTOK8_B, NKVT,
+          (double)FIXED_B / 1e6);
+
+  // hipMalloc that returns null instead of exiting: a full pool must fall back
+  // to an error code, not kill the serving thread.
+  auto try_dev = [](size_t n) -> void * {
+    void *p = nullptr;
+    return (hipMalloc(&p, n) == hipSuccess) ? p : nullptr;
+  };
+
+  // The 26 KV tensors of the working set, in the order the pool stores them.
+  auto kv_tensor_ptrs = [&](int d, std::vector<void *> &tp) {
+    tp.resize((size_t)NKVT);
+    size_t i = 0;
+    for (int L : fa_layers) { tp[i++] = kv_k[d][L]; tp[i++] = kv_v[d][L]; }
+    tp[i++] = mtp_kv_k[d];
+    tp[i++] = mtp_kv_v[d];
+  };
+  g_nkvt = NKVT;
+  for (int d = 0; d < TP; ++d) {
+    std::vector<void *> tp;
+    kv_tensor_ptrs(d, tp);
+    for (int t = 0; t < NKVT; ++t) g_kvt[d][t] = tp[t];
+  }
+
+  // Grow a session's device regions to hold `need_tokens` of KV. The fixed block
+  // is allocated once; the KV region doubles from 8192 up to ctx.
+  auto session_ensure = [&](int h, int need_tokens) -> bool {
+    SnvHostSess &s = g_sess[h];
+    const double talloc0 = now_ms();
+    if (!s.fixed[0]) {
+      if (g_pool_committed + FIXED_B > g_pool_budget) {
+        fprintf(stderr, "session %d: kv pool budget hit on fixed block\n", h);
+        return false;
+      }
+      for (int d = 0; d < TP; ++d) {
+        HIP_CHECK(hipSetDevice(d));
+        void *p = try_dev(FIXED_B);
+        if (!p) {
+          fprintf(stderr, "session %d: fixed state alloc failed (%zu B)\n", h, FIXED_B);
+          return false;
+        }
+        s.fixed[d] = p;
+      }
+      HIP_CHECK(hipSetDevice(0));
+      g_pool_committed += FIXED_B;   // per-rank; all four ranks hold the same block
+    }
+    int cap = s.cap ? s.cap : std::min(ctx, 8192);
+    if (s.kv8[0] && need_tokens <= cap) { s.cap = cap; return true; }
+    while (cap < need_tokens && cap < ctx) cap = std::min(ctx, cap * 2);
+    const int oldcap = s.cap;
+    const size_t oldbytes = (size_t)oldcap * KVTOK8_B;
+    const size_t newbytes = (size_t)cap * KVTOK8_B;
+    const size_t extra = (newbytes > oldbytes) ? (newbytes - oldbytes) : 0;
+    if (g_pool_committed + extra > g_pool_budget) {
+      fprintf(stderr,
+              "session %d: kv pool budget hit (%.2f of %.2f GiB committed, "
+              "need +%.2f GiB for %d tokens)\n",
+              h, (double)g_pool_committed / (double)(1 << 30),
+              (double)g_pool_budget / (double)(1 << 30),
+              (double)extra / (double)(1 << 30), cap);
+      return false;
+    }
+    const int nkv_old = (oldcap && s.kv8[0] && s.pos >= 0) ? std::min(s.pos + 1, oldcap) : 0;
+    const double tkv0 = now_ms();
+    for (int d = 0; d < TP; ++d) {
+      HIP_CHECK(hipSetDevice(d));
+      uint8_t *np = (uint8_t *)try_dev(newbytes);
+      float *ns = (float *)try_dev((size_t)NKVT * cap * 4);
+      if (!np || !ns) {
+        if (np) hipFree(np);
+        if (ns) hipFree(ns);
+        fprintf(stderr, "session %d: kv alloc failed (%zu B)\n", h, newbytes);
+        return false;
+      }
+      if (s.kv8[d] && nkv_old > 0) {
+        const hipStream_t st = g_ar[d].stream;
+        for (int t = 0; t < NKVT; ++t) {
+          HIP_CHECK(hipMemcpyAsync(np + (size_t)t * cap * HD,
+                                   s.kv8[d] + (size_t)t * oldcap * HD,
+                                   (size_t)nkv_old * HD, hipMemcpyDeviceToDevice, st));
+          HIP_CHECK(hipMemcpyAsync(ns + (size_t)t * cap,
+                                   s.kvsc[d] + (size_t)t * oldcap,
+                                   (size_t)nkv_old * 4, hipMemcpyDeviceToDevice, st));
+        }
+        HIP_CHECK(hipStreamSynchronize(st));
+        HIP_CHECK(hipFree(s.kv8[d]));
+        HIP_CHECK(hipFree(s.kvsc[d]));
+      }
+      s.kv8[d] = np; s.kvsc[d] = ns;
+    }
+    HIP_CHECK(hipSetDevice(0));
+    g_pool_committed = g_pool_committed - oldbytes + newbytes;
+    g_pool_tokens += (long long)(cap - oldcap);
+    s.cap = cap;
+    s.kv_us += (long long)((now_ms() - tkv0) * 1000.0);
+    s.alloc_us += (long long)((now_ms() - talloc0) * 1000.0);
+    return true;
+  };
+
+  // Quantise the hot working set into a session's pool region (only 0..pos).
+  auto session_offload = [&](int h) -> bool {
+    if (h < 0 || h >= (int)g_sess.size() || !g_sess[h].used) return true;
+    SnvHostSess &s = g_sess[h];
+    auto rit = g_runs.find(h);
+    const bool mid = (rit != g_runs.end() && rit->second.base > 0);
+    s.mid = mid;
+    s.pos = mid ? (rit->second.base - 1) : (g_prefilled ? g_pos : -1);
+    s.pending = mid ? 0 : g_pending_tok;
+    if (mid) {
+      s.hist.assign(rit->second.ids.begin(), rit->second.ids.begin() + rit->second.base);
+    } else {
+      s.hist.assign(hist.begin(), hist.end());
+    }
+    const int nkv = s.pos + 1;
+    if (nkv <= 0) return true;
+    if (!session_ensure(h, nkv)) return false;
+    for (int d = 0; d < TP; ++d) {
+      HIP_CHECK(hipSetDevice(d));
+      const hipStream_t st = g_ar[d].stream;
+      std::vector<void *> tp;
+      kv_tensor_ptrs(d, tp);
+      const int blocks = (nkv + 7) / 8;
+      for (int t = 0; t < NKVT; ++t)
+        snv::snv_kv_quant_c<<<blocks, 256, 0, st>>>(
+            (const uint16_t *)tp[t], s.kv8[d] + (size_t)t * s.cap * HD,
+            s.kvsc[d] + (size_t)t * s.cap, nkv);
+      char *f = (char *)s.fixed[d];
+      size_t o = 0;
+      for (int i = 0; i < (int)la_layers.size(); ++i) {
+        HIP_CHECK(hipMemcpyAsync(f + o, layers[d][la_layers[i]].la_state, LA_STATE_B, hipMemcpyDeviceToDevice, st)); o += LA_STATE_B;
+      }
+      for (int i = 0; i < (int)la_layers.size(); ++i) {
+        HIP_CHECK(hipMemcpyAsync(f + o, layers[d][la_layers[i]].la_xr, LA_XR_B, hipMemcpyDeviceToDevice, st)); o += LA_XR_B;
+      }
+      HIP_CHECK(hipMemcpyAsync(f + o, scr[d].ple_buf, PLE_B, hipMemcpyDeviceToDevice, st)); o += PLE_B;
+      HIP_CHECK(hipMemcpyAsync(f + o, scr[d].vple_ring, PLE_B, hipMemcpyDeviceToDevice, st)); o += PLE_B;
+      HIP_CHECK(hipMemcpyAsync(f + o, scr[d].hidden, RESID_B, hipMemcpyDeviceToDevice, st)); o += RESID_B;
+      HIP_CHECK(hipMemcpyAsync(f + o, scr[d].prev_block, PB_B, hipMemcpyDeviceToDevice, st)); o += PB_B;
+      HIP_CHECK(hipMemcpyAsync(f + o, scr[d].prev_inj, PI_B, hipMemcpyDeviceToDevice, st));
+    }
+    for (int d = 0; d < TP; ++d) { HIP_CHECK(hipSetDevice(d)); HIP_CHECK(hipStreamSynchronize(g_ar[d].stream)); }
+    HIP_CHECK(hipSetDevice(0));
+    return true;
+  };
+
+  // Dequantise a session's pool region back into the hot working set. A session
+  // with no committed tokens (pos < 0) is a cold start: zero the GDN/PLE/drafter
+  // state.  A session with a suspended prefill run resumes it (the run's host
+  // state is the full prompt, and the sequence is not complete until it ends).
+  auto session_restore = [&](int h) -> bool {
+    SnvHostSess &s = g_sess[h];
+    auto rit = g_runs.find(h);
+    const bool mid = (rit != g_runs.end());
+    const int nkv = s.pos + 1;
+    if (nkv <= 0) {
+      reset_fn();
+      g_prefilled = false;
+      if (mid) {
+        hist.assign(rit->second.ids.begin(), rit->second.ids.end());
+        g_hist.assign(hist.begin(), hist.end());
+      }
+      return true;
+    }
+    if (!session_ensure(h, nkv)) return false;
+    for (int d = 0; d < TP; ++d) {
+      HIP_CHECK(hipSetDevice(d));
+      const hipStream_t st = g_ar[d].stream;
+      std::vector<void *> tp;
+      kv_tensor_ptrs(d, tp);
+      const int blocks = (nkv + 7) / 8;
+      for (int t = 0; t < NKVT; ++t)
+        snv::snv_kv_dequant_c<<<blocks, 256, 0, st>>>(
+            s.kv8[d] + (size_t)t * s.cap * HD, s.kvsc[d] + (size_t)t * s.cap,
+            (uint16_t *)tp[t], nkv);
+      char *f = (char *)s.fixed[d];
+      size_t o = 0;
+      for (int i = 0; i < (int)la_layers.size(); ++i) {
+        HIP_CHECK(hipMemcpyAsync(layers[d][la_layers[i]].la_state, f + o, LA_STATE_B, hipMemcpyDeviceToDevice, st)); o += LA_STATE_B;
+      }
+      for (int i = 0; i < (int)la_layers.size(); ++i) {
+        HIP_CHECK(hipMemcpyAsync(layers[d][la_layers[i]].la_xr, f + o, LA_XR_B, hipMemcpyDeviceToDevice, st)); o += LA_XR_B;
+      }
+      HIP_CHECK(hipMemcpyAsync(scr[d].ple_buf, f + o, PLE_B, hipMemcpyDeviceToDevice, st)); o += PLE_B;
+      HIP_CHECK(hipMemcpyAsync(scr[d].vple_ring, f + o, PLE_B, hipMemcpyDeviceToDevice, st)); o += PLE_B;
+      HIP_CHECK(hipMemcpyAsync(scr[d].hidden, f + o, RESID_B, hipMemcpyDeviceToDevice, st)); o += RESID_B;
+      HIP_CHECK(hipMemcpyAsync(scr[d].prev_block, f + o, PB_B, hipMemcpyDeviceToDevice, st)); o += PB_B;
+      HIP_CHECK(hipMemcpyAsync(scr[d].prev_inj, f + o, PI_B, hipMemcpyDeviceToDevice, st));
+    }
+    for (int d = 0; d < TP; ++d) { HIP_CHECK(hipSetDevice(d)); HIP_CHECK(hipStreamSynchronize(g_ar[d].stream)); }
+    HIP_CHECK(hipSetDevice(0));
+    g_pos = s.pos;
+    g_pending_tok = s.pending;
+    if (mid) {
+      hist.assign(rit->second.ids.begin(), rit->second.ids.end());
+      g_hist.assign(hist.begin(), hist.end());
+      g_prefilled = false;
+    } else {
+      hist.assign(s.hist.begin(), s.hist.end());
+      g_hist.assign(s.hist.begin(), s.hist.end());
+      g_prefilled = !s.mid;
+    }
+    return true;
+  };
+
+  auto session_bind = [&](int h) -> bool {
+    if (h == g_hot) return true;
+    const double t0 = now_ms();
+    int swapped = 0;
+    if (g_hot >= 0 && g_sess[g_hot].used) {
+      if (!session_offload(g_hot)) return false;
+      swapped = 1;
+    }
+    if (!session_restore(h)) return false;
+    g_hot = h;
+    SnvHostSess &s = g_sess[h];
+    s.swap_us = (long long)((now_ms() - t0) * 1000.0);
+    s.swaps++;
+    s.last_used = now_ms();
+    g_req_out_swapped = swapped;
+    g_req_out_swap_us = s.swap_us;
+    return true;
+  };
+
+  auto session_drop = [&](int h) -> bool {
+    if (h < 0 || h >= (int)g_sess.size() || !g_sess[h].used) return false;
+    prun_end(h);
+    SnvHostSess &s = g_sess[h];
+    size_t freed = (size_t)(s.cap ? s.cap : 0) * KVTOK8_B;
+    if (s.fixed[0]) freed += FIXED_B;
+    for (int d = 0; d < TP; ++d) {
+      HIP_CHECK(hipSetDevice(d));
+      if (s.kv8[d]) HIP_CHECK(hipFree(s.kv8[d]));
+      if (s.kvsc[d]) HIP_CHECK(hipFree(s.kvsc[d]));
+      if (s.fixed[d]) HIP_CHECK(hipFree(s.fixed[d]));
+    }
+    HIP_CHECK(hipSetDevice(0));
+    g_pool_committed = (g_pool_committed > freed) ? g_pool_committed - freed : 0;
+    g_pool_tokens -= s.cap;
+    if (h == g_hot) g_hot = -1;
+    s = SnvHostSess();
+    return true;
+  };
+
+  // Seed the M=4 verify pass's PLE conv ring from the prefill's decode ring and
+  // reset the per-request speculation counters. Runs after every prefill.
+  auto after_prefill = [&]() {
+    for (int dd = 0; dd < TP; ++dd) {
+      HIP_CHECK(hipSetDevice(dd));
+      HIP_CHECK(hipMemcpyAsync(scr[dd].vple_ring, scr[dd].ple_buf,
+                               (size_t)14 * HCH * 2, hipMemcpyDeviceToDevice, g_ar[dd].stream));
+      HIP_CHECK(hipStreamSynchronize(g_ar[dd].stream));
+    }
+    HIP_CHECK(hipSetDevice(0));
+    g_mtp_rounds = 0; g_mtp_tokens = 0;
+    g_mtp_acc[0] = g_mtp_acc[1] = g_mtp_acc[2] = g_mtp_acc[3] = 0;
   };
 
   // ---------------------------------------------------------------- request loop
@@ -455,6 +855,7 @@
     g_best_id[d] = d_best_id[d];
     g_best_val[d] = d_best_val[d];
   }
+  g_lm_logits0 = scr[0].lm_logits;
   g_ctx_v = ctx;
   g_pos = 0; g_pending_tok = 0; g_hist.clear();
   // M3: MTP speculation is greedy-only and needs the locked GV/GC graphs. Capture
@@ -472,6 +873,18 @@
     fprintf(stderr, "MTP: speculation off (g_mtp_on=%d SONIVA_MTP=%s)\n",
             (int)g_mtp_on, getenv("SONIVA_MTP") ? getenv("SONIVA_MTP") : "1");
   }
+  // v0.2b: session table + the default session that the legacy ABI calls use.
+  // Session state is allocated lazily in VRAM (see session_ensure), so there is
+  // no pre-allocated pool: idle VRAM is unchanged until a session grows.
+  g_sess.assign(SNV_MAX_SESSIONS, SnvHostSess());
+  {
+    int h = -1;
+    for (int i = 0; i < SNV_MAX_SESSIONS; ++i) if (!g_sess[i].used) { h = i; break; }
+    g_sess[h].used = true;
+    g_sess[h].key = "default";
+    g_sess[h].last_used = now_ms();
+    g_hot = h;
+  }
   {
     std::lock_guard<std::mutex> lk(g_mu);
     g_engine_ready = true;
@@ -484,42 +897,165 @@
     const int nreq = g_req_n;
     std::vector<int32_t> rid = g_req_ids;
     soniva_sampling_cfg rcfg = g_req_cfg;
+    const int64_t rh = g_req_handle;
+    const std::string rkey = g_req_key;
     lk.unlock();
     g_rc = 0;
+    g_req_out_reused = 0; g_req_out_prefilled = 0; g_req_out_swapped = 0;
+    g_req_out_done = 0;
     if (req == SONIVA_REQ_PREFILL) {
+      g_cancel_req.store(false);
       if (nreq <= 0) { g_rc = SONIVA_E_INVALID_ARG; }
       else {
         const bool chunked = !(getenv("SONIVA_PREFILL") && !strcmp(getenv("SONIVA_PREFILL"), "token"));
-        g_pos = 0; g_hist.clear();
+        reset_fn();
+        g_prefilled = false;
         hist.assign(rid.begin(), rid.end());
-        if (chunked && nreq > 1) g_pending_tok = g_prefill_chunk(rid.data(), nreq);
+        g_last_mtp_base = -1;
+        if (chunked && nreq > 1) g_pending_tok = g_prefill_chunk(rid.data(), nreq, 0);
         else g_pending_tok = g_prefill_token(rid.data(), nreq);
-        // M3: seed the M=4 verify pass's PLE conv ring from the prefill's decode ring.
-        // Both prefill paths write scr[d].ple_buf (position-indexed normalized PLE,
-        // slot = pos % 14); the verify pass reads scr[d].vple_ring. Without this copy
-        // the first ~9 verify rounds would read stale conv history from positions
-        // before the prompt and the spec output would diverge from the plain decode.
-        for (int dd = 0; dd < TP; ++dd) {
-          HIP_CHECK(hipSetDevice(dd));
-          HIP_CHECK(hipMemcpyAsync(scr[dd].vple_ring, scr[dd].ple_buf,
-                                   (size_t)14 * HCH * 2, hipMemcpyDeviceToDevice, g_ar[dd].stream));
-          HIP_CHECK(hipStreamSynchronize(g_ar[dd].stream));
+        if (g_rc == SONIVA_E_CANCELLED) {
+          reset_fn(); g_prefilled = false;
+        } else {
+          after_prefill();
+          if (!g_snvdmp.empty()) {
+            std::vector<float> lg((size_t)VOCAB_L);
+            HIP_CHECK(hipSetDevice(0));
+            HIP_CHECK(hipMemcpy(lg.data(), scr[0].lm_logits, (size_t)VOCAB_L * 4, hipMemcpyDeviceToHost));
+            std::string pth = g_snvdmp + "/lm_last.bin";
+            FILE *f = fopen(pth.c_str(), "wb");
+            if (f) { fwrite(lg.data(), 4, (size_t)VOCAB_L, f); fclose(f); }
+          }
+          g_pos = nreq - 1;
+          g_hist.assign(rid.begin(), rid.end());
+          g_prefilled = true;
         }
-        HIP_CHECK(hipSetDevice(0));
-        // per-request speculation counters
-        g_mtp_rounds = 0; g_mtp_tokens = 0;
-        g_mtp_acc[0] = g_mtp_acc[1] = g_mtp_acc[2] = g_mtp_acc[3] = 0;
-        if (!g_snvdmp.empty()) {
-          std::vector<float> lg((size_t)VOCAB_L);
-          HIP_CHECK(hipSetDevice(0));
-          HIP_CHECK(hipMemcpy(lg.data(), scr[0].lm_logits, (size_t)VOCAB_L * 4, hipMemcpyDeviceToHost));
-          std::string pth = g_snvdmp + "/lm_last.bin";
-          FILE *f = fopen(pth.c_str(), "wb");
-          if (f) { fwrite(lg.data(), 4, (size_t)VOCAB_L, f); fclose(f); }
+      }
+    } else if (req == SONIVA_REQ_PREFILL_DELTA) {
+      const int h = g_hot;   // the ABI has no handle argument: it targets the bound session
+      g_cancel_req.store(false);
+      if (h < 0 || h >= (int)g_sess.size() || !g_sess[h].used) {
+        g_rc = SONIVA_E_NO_SESSION;
+      } else if (nreq <= 0 || nreq >= g_ctx_v) {
+        g_rc = SONIVA_E_CTX_OVERFLOW;
+      } else {
+        int lcp = 0;
+        while (lcp < (int)hist.size() && lcp < nreq && hist[lcp] == rid[lcp]) ++lcp;
+        const bool extension = g_prefilled && lcp == (int)hist.size();
+        if (extension && lcp == nreq) {
+          // Identical prompt: the session is already at this position; decode.
+          g_req_out_reused = nreq;
+          g_req_out_prefilled = 0;
+        } else if (extension) {
+          hist.resize((size_t)nreq);
+          for (int i = lcp; i < nreq; ++i) hist[i] = rid[i];
+          g_last_mtp_base = -1;
+          g_pending_tok = g_prefill_chunk(rid.data(), nreq, lcp);
+          if (g_rc == SONIVA_E_CANCELLED) {
+            reset_fn(); g_prefilled = false;
+            g_sess[h].pos = -1; g_sess[h].pending = 0; g_sess[h].hist.clear();
+          } else {
+            after_prefill();
+            g_pos = nreq - 1;
+            g_hist.assign(hist.begin(), hist.end());
+            g_prefilled = true;
+            g_req_out_reused = lcp;
+            g_req_out_prefilled = nreq - lcp;
+          }
+        } else {
+          // Not an extension (edited history / new conversation): cold prefill.
+          reset_fn();
+          g_prefilled = false;
+          hist.assign(rid.begin(), rid.end());
+          g_last_mtp_base = -1;
+          g_pending_tok = g_prefill_chunk(rid.data(), nreq, 0);
+          if (g_rc == SONIVA_E_CANCELLED) {
+            reset_fn(); g_prefilled = false;
+            g_sess[h].pos = -1; g_sess[h].pending = 0; g_sess[h].hist.clear();
+          } else {
+            after_prefill();
+            g_pos = nreq - 1;
+            g_hist.assign(rid.begin(), rid.end());
+            g_prefilled = true;
+            g_req_out_reused = 0;
+            g_req_out_prefilled = nreq;
+          }
         }
-        g_pos = nreq - 1;
-        g_hist.assign(rid.begin(), rid.end());
-        g_prefilled = true;
+        g_sess[h].last_used = now_ms();
+      }
+    } else if (req == SONIVA_REQ_PREFILL_BEGIN) {
+      // Set up a resumable prefill for the bound session: prefix match, cold
+      // reset when the prompt is not an extension, score buffers, base offset.
+      const int h = g_hot;
+      g_cancel_req.store(false);
+      if (h < 0 || h >= (int)g_sess.size() || !g_sess[h].used) {
+        g_rc = SONIVA_E_NO_SESSION;
+      } else if (nreq <= 0 || nreq >= g_ctx_v) {
+        g_rc = SONIVA_E_CTX_OVERFLOW;
+      } else {
+        int lcp = 0;
+        while (lcp < (int)hist.size() && lcp < nreq && hist[lcp] == rid[lcp]) ++lcp;
+        const bool extension = g_prefilled && lcp == (int)hist.size();
+        if (extension && lcp == nreq) {
+          // Identical prompt: the session is already at this position.
+          g_req_out_reused = nreq;
+          g_req_out_prefilled = 0;
+          g_req_out_done = 1;
+        } else {
+          int base0 = 0;
+          if (extension) {
+            hist.resize((size_t)nreq);
+            for (int i = lcp; i < nreq; ++i) hist[i] = rid[i];
+            base0 = lcp;
+          } else {
+            reset_fn();
+            g_prefilled = false;
+            hist.assign(rid.begin(), rid.end());
+          }
+          g_last_mtp_base = -1;
+          prun_begin(h, rid.data(), nreq, base0);
+          g_req_out_reused = extension ? lcp : 0;
+          g_req_out_prefilled = 0;
+          g_req_out_done = 0;
+        }
+        g_sess[h].last_used = now_ms();
+      }
+    } else if (req == SONIVA_REQ_PREFILL_SLICE) {
+      // Run one chunk of the bound session's resumable prefill (budget = handle).
+      const int budget = (int)rh;
+      const int h = g_hot;
+      auto it = g_runs.find(h);
+      if (h < 0 || it == g_runs.end()) {
+        g_rc = SONIVA_E_NO_PREFILL;
+      } else {
+        const int rc = prun_step(h, budget);
+        if (rc == SONIVA_E_CANCELLED) {
+          prun_end(h);
+          reset_fn();
+          g_prefilled = false;
+          if (g_sess[h].used) {
+            g_sess[h].pos = -1; g_sess[h].pending = 0;
+            g_sess[h].hist.clear(); g_sess[h].mid = false;
+          }
+          g_req_out_prefilled = 0;
+          g_req_out_done = 1;
+          g_rc = SONIVA_E_CANCELLED;
+        } else {
+          it = g_runs.find(h);
+          g_req_out_prefilled = it->second.base;
+          if (it->second.base >= it->second.n) {
+            after_prefill();
+            g_pending_tok = it->second.last;
+            g_pos = it->second.n - 1;
+            g_hist.assign(hist.begin(), hist.end());
+            g_prefilled = true;
+            prun_end(h);
+            g_sess[h].mid = false;
+            g_req_out_done = 1;
+          } else {
+            g_req_out_done = 0;
+          }
+        }
       }
     } else if (req == SONIVA_REQ_STEP) {
       if (!g_prefilled) {
@@ -540,6 +1076,7 @@
           g_pending_tok = g_step(g_pos + 1, tok);
           g_pos += 1;
           g_hist.push_back(tok);
+          g_last_mtp_base = -1;
         }
       } else if (g_mtp_on && g_mtp_greedy && g_pos + 5 <= g_ctx_v) {
         // Greedy MTP speculative round: K drafter tokens -> M=4 target verify ->
@@ -576,6 +1113,8 @@
         HIP_CHECK(hipSetDevice(0));
         g_pos = pos + 1 + a;
         g_pending_tok = vid[a];
+        g_last_mtp_base = pos;
+        for (int r = 0; r < 4; ++r) g_last_mtp_vid[r] = (r < (int)vid.size()) ? vid[r] : 0;
         ++g_mtp_rounds; g_mtp_tokens += (a + 1); g_mtp_acc[a]++;
       } else {
         // Greedy plain decode: MTP off, or the M=4 verify pass would write past
@@ -591,11 +1130,88 @@
           g_pending_tok = g_step(g_pos + 1, tok);
           g_pos += 1;
           g_hist.push_back(tok);
+          g_last_mtp_base = -1;
         }
       }
     } else if (req == SONIVA_REQ_RESET) {
-      g_reset_fn();
+      reset_fn();
       g_prefilled = false;
+    } else if (req == SONIVA_REQ_SESS_CREATE) {
+      int h = -1;
+      for (int i = 0; i < (int)g_sess.size(); ++i)
+        if (g_sess[i].used && g_sess[i].key == rkey) { h = i; break; }
+      if (h < 0)
+        for (int i = 0; i < (int)g_sess.size(); ++i)
+          if (!g_sess[i].used) { h = i; break; }
+      if (h < 0) {
+        g_rc = SONIVA_E_TOO_MANY_SESSIONS;
+      } else {
+        SnvHostSess &s = g_sess[h];
+        if (!s.used) { s = SnvHostSess(); s.used = true; s.key = rkey; }
+        s.last_used = now_ms();
+        g_req_out_handle = h;
+      }
+    } else if (req == SONIVA_REQ_SESS_DESTROY) {
+      if (rh < 0 || rh >= (int)g_sess.size() || !g_sess[rh].used) g_rc = SONIVA_E_NO_SESSION;
+      else if (!session_drop((int)rh)) g_rc = SONIVA_E_INTERNAL;
+    } else if (req == SONIVA_REQ_SESS_BIND) {
+      const int h = (int)rh;
+      if (h < 0 || h >= (int)g_sess.size() || !g_sess[h].used) g_rc = SONIVA_E_NO_SESSION;
+      else if (!session_bind(h)) g_rc = SONIVA_E_INTERNAL;
+    } else if (req == SONIVA_REQ_SESS_OFFLOAD) {
+      const int h = (int)rh;
+      if (h < 0 || h >= (int)g_sess.size() || !g_sess[h].used) g_rc = SONIVA_E_NO_SESSION;
+      else if (h != g_hot) g_rc = SONIVA_E_NOT_BOUND;
+      else if (!session_offload(h)) g_rc = SONIVA_E_INTERNAL;
+    } else if (req == SONIVA_REQ_SESS_RESET) {
+      const int h = (int)rh;
+      if (h < 0 || h >= (int)g_sess.size() || !g_sess[h].used) {
+        g_rc = SONIVA_E_NO_SESSION;
+      } else {
+        if (h == g_hot) { reset_fn(); g_prefilled = false; }
+        g_sess[h].pos = -1; g_sess[h].pending = 0; g_sess[h].hist.clear();
+        g_sess[h].last_used = now_ms();
+      }
+    } else if (req == SONIVA_REQ_SESS_STATS) {
+      const int h = (int)rh;
+      if (h < 0 || h >= (int)g_sess.size() || !g_sess[h].used) {
+        g_rc = SONIVA_E_NO_SESSION;
+      } else {
+        SnvHostSess &s = g_sess[h];
+        // report the live position for the hot session
+        const int live_pos = (h == g_hot && g_prefilled) ? g_pos : s.pos;
+        g_req_stats[0] = live_pos;
+        g_req_stats[1] = (h == g_hot && g_prefilled) ? (int64_t)hist.size() : (int64_t)s.hist.size();
+        g_req_stats[2] = (int64_t)s.cap * (int64_t)KVTOK8_B * TP;
+        g_req_stats[3] = (int64_t)FIXED_B * TP;
+        g_req_stats[4] = (int64_t)s.swaps;
+        g_req_stats[5] = s.swap_us;
+        g_req_stats[6] = (h == g_hot) ? 1 : 0;
+        g_req_stats[7] = (int64_t)s.last_used;
+        g_req_stats[8] = s.alloc_us;
+        g_req_stats[9] = s.kv_us;
+      }
+    } else if (req == SONIVA_REQ_SESS_LRU) {
+      std::vector<int> order;
+      for (int i = 0; i < (int)g_sess.size(); ++i) if (g_sess[i].used) order.push_back(i);
+      std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return g_sess[a].last_used < g_sess[b].last_used;
+      });
+      g_req_lru_n = std::min<int>((int)order.size(), SNV_MAX_SESSIONS);
+      for (int i = 0; i < g_req_lru_n; ++i) g_req_lru[i] = order[i];
+    } else if (req == SONIVA_REQ_REWIND) {
+      const int keep = (int)rh;
+      if (!g_prefilled || g_last_mtp_base < 0) {
+        g_rc = SONIVA_E_INTERNAL;
+      } else if (keep < 1 || keep > g_out_n) {
+        g_rc = SONIVA_E_INVALID_ARG;
+      } else if (keep < g_out_n) {
+        g_pos = g_last_mtp_base + keep;
+        hist.resize((size_t)g_pos + 1);
+        g_hist.resize((size_t)g_pos + 1);
+        g_pending_tok = g_last_mtp_vid[keep - 1];
+        g_mtp_tokens -= (g_out_n - keep);
+      }
     } else if (req == SONIVA_REQ_SHUTDOWN) {
       break;
     }

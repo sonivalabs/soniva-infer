@@ -23,6 +23,10 @@ E_NOT_READY = -1
 E_INVALID_ARG = -2
 E_CTX_OVERFLOW = -3
 E_NO_PREFILL = -4
+E_CANCELLED = -6
+E_NO_SESSION = -7
+E_TOO_MANY_SESSIONS = -8
+E_NOT_BOUND = -9
 
 
 class SamplingCfg(ctypes.Structure):
@@ -73,9 +77,9 @@ class AbiGuardTest(unittest.TestCase):
             self.assertEqual(self.lib.soniva_prefill(_ids(1, 2), n), E_INVALID_ARG)
 
     def test_prefill_over_hard_ctx_ceiling(self):
-        # 65537 is above the library's maximum ctx, rejected before init.
+        # 262145 is above the library's hard ctx ceiling, rejected before init.
         arr = (ctypes.c_int32 * 1)(1)
-        self.assertEqual(self.lib.soniva_prefill(arr, 65537), E_INVALID_ARG)
+        self.assertEqual(self.lib.soniva_prefill(arr, 262145), E_INVALID_ARG)
 
     def test_prefill_negative_token_id(self):
         self.assertEqual(self.lib.soniva_prefill(_ids(0, -1, 5), 3), E_INVALID_ARG)
@@ -149,6 +153,108 @@ class AbiGuardTest(unittest.TestCase):
     def test_init_null_or_empty_model_dir(self):
         self.assertEqual(self.lib.soniva_init(None, 65536), E_INVALID_ARG)
         self.assertEqual(self.lib.soniva_init(b"", 65536), E_INVALID_ARG)
+
+    # ------------------------------------------------------ v0.2 sessions
+    def _bind_session(self):
+        lib = self.lib
+        lib.soniva_session_create.argtypes = [ctypes.c_char_p]
+        lib.soniva_session_create.restype = ctypes.c_int64
+        lib.soniva_session_bind.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_int)]
+        lib.soniva_session_bind.restype = ctypes.c_int
+        lib.soniva_session_stats.argtypes = [
+            ctypes.c_int64, ctypes.POINTER(ctypes.c_int64)
+        ]
+        lib.soniva_session_stats.restype = ctypes.c_int
+        lib.soniva_session_destroy.argtypes = [ctypes.c_int64]
+        lib.soniva_session_destroy.restype = ctypes.c_int
+        lib.soniva_session_lru.argtypes = [ctypes.POINTER(ctypes.c_int64), ctypes.c_int]
+        lib.soniva_session_lru.restype = ctypes.c_int
+        lib.soniva_prefill_delta.argtypes = [
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.soniva_prefill_delta.restype = ctypes.c_int
+        lib.soniva_cancel.argtypes = []
+        lib.soniva_cancel.restype = ctypes.c_int
+        lib.soniva_version.argtypes = []
+        lib.soniva_version.restype = ctypes.c_char_p
+
+    def test_session_create_null_key(self):
+        self._bind_session()
+        self.assertEqual(self.lib.soniva_session_create(None), E_INVALID_ARG)
+        self.assertEqual(self.lib.soniva_session_create(b""), E_INVALID_ARG)
+
+    def test_session_create_before_init(self):
+        self._bind_session()
+        self.assertEqual(self.lib.soniva_session_create(b"u1"), E_NOT_READY)
+
+    def test_session_bad_handles(self):
+        self._bind_session()
+        sw = ctypes.c_int(0)
+        for h in (-1, 64, 9999):
+            self.assertEqual(self.lib.soniva_session_bind(h, ctypes.byref(sw)), E_NO_SESSION)
+            self.assertEqual(self.lib.soniva_session_destroy(h), E_NO_SESSION)
+            out = (ctypes.c_int64 * 8)()
+            self.assertEqual(self.lib.soniva_session_stats(h, out), E_NO_SESSION)
+
+    def test_session_bind_null_out(self):
+        self._bind_session()
+        self.assertEqual(self.lib.soniva_session_bind(0, None), E_INVALID_ARG)
+
+    def test_session_stats_null_out(self):
+        self._bind_session()
+        self.assertEqual(self.lib.soniva_session_stats(0, None), E_INVALID_ARG)
+
+    def test_session_lru_null_out(self):
+        self._bind_session()
+        self.assertEqual(self.lib.soniva_session_lru(None, 8), E_INVALID_ARG)
+
+    def test_prefill_delta_guards(self):
+        self._bind_session()
+        r = ctypes.c_int(0)
+        p = ctypes.c_int(0)
+        self.assertEqual(
+            self.lib.soniva_prefill_delta(None, 4, ctypes.byref(r), ctypes.byref(p)),
+            E_INVALID_ARG,
+        )
+        self.assertEqual(
+            self.lib.soniva_prefill_delta(_ids(1, 2), 0, ctypes.byref(r), ctypes.byref(p)),
+            E_INVALID_ARG,
+        )
+        self.assertEqual(
+            self.lib.soniva_prefill_delta(_ids(1, 2), 2, None, ctypes.byref(p)),
+            E_INVALID_ARG,
+        )
+        self.assertEqual(
+            self.lib.soniva_prefill_delta(_ids(1, VOCAB), 2, ctypes.byref(r), ctypes.byref(p)),
+            E_INVALID_ARG,
+        )
+        # valid args, engine not initialised
+        self.assertEqual(
+            self.lib.soniva_prefill_delta(_ids(1, 2), 2, ctypes.byref(r), ctypes.byref(p)),
+            E_NOT_READY,
+        )
+
+    def test_cancel_is_callable_before_init(self):
+        self._bind_session()
+        self.assertEqual(self.lib.soniva_cancel(), OK)
+
+    def test_step_rewind_guards(self):
+        self._bind_session()
+        self.lib.soniva_step_rewind.argtypes = [ctypes.c_int]
+        self.lib.soniva_step_rewind.restype = ctypes.c_int
+        for k in (0, -1, -1000):
+            self.assertEqual(self.lib.soniva_step_rewind(k), E_INVALID_ARG)
+        # valid argument, engine not initialised
+        self.assertEqual(self.lib.soniva_step_rewind(1), E_NOT_READY)
+
+    def test_version_reports_sessions(self):
+        self._bind_session()
+        v = self.lib.soniva_version().decode()
+        self.assertIn("0.2", v)
+        self.assertIn("sessions", v)
 
 
 if __name__ == "__main__":

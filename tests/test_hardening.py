@@ -241,5 +241,89 @@ class DebugRouteTest(unittest.TestCase):
             importlib.reload(server)
 
 
+class ChatTemplateKwargsTest(unittest.TestCase):
+    """``chat_template_kwargs`` must not duplicate ``enable_thinking``.
+
+    Regression seen on the reference 4x R9700 node (2026-12-13): the route passed
+    ``enable_thinking`` explicitly *and* forwarded the copy from
+    ``chat_template_kwargs``, so ``{"enable_thinking": false}`` raised
+    ``TypeError: render_chat() got multiple values for keyword argument`` and
+    surfaced as HTTP 500.
+    """
+
+    def _body(self, **kw):
+        base = dict(enable_thinking=None, chat_template_kwargs=None)
+        base.update(kw)
+        return types.SimpleNamespace(**base)
+
+    def test_kwargs_thinking_false_is_consumed(self):
+        thinking, kwargs = server._template_args(
+            self._body(chat_template_kwargs={"enable_thinking": False})
+        )
+        self.assertFalse(thinking)
+        self.assertNotIn("enable_thinking", kwargs)
+
+    def test_kwargs_thinking_true_is_consumed(self):
+        thinking, kwargs = server._template_args(
+            self._body(chat_template_kwargs={"enable_thinking": True})
+        )
+        self.assertTrue(thinking)
+        self.assertEqual(kwargs, {})
+
+    def test_top_level_field_wins(self):
+        thinking, kwargs = server._template_args(
+            self._body(
+                enable_thinking=True,
+                chat_template_kwargs={"enable_thinking": False},
+            )
+        )
+        self.assertTrue(thinking)
+        self.assertNotIn("enable_thinking", kwargs)
+
+    def test_default_is_thinking_on(self):
+        thinking, kwargs = server._template_args(self._body())
+        self.assertTrue(thinking)
+        self.assertEqual(kwargs, {})
+
+    def test_add_generation_prompt_is_stripped(self):
+        thinking, kwargs = server._template_args(
+            self._body(chat_template_kwargs={"add_generation_prompt": True})
+        )
+        self.assertTrue(thinking)
+        self.assertEqual(kwargs, {})
+
+    def test_other_kwargs_are_forwarded(self):
+        thinking, kwargs = server._template_args(
+            self._body(
+                chat_template_kwargs={
+                    "enable_thinking": False,
+                    "add_generation_prompt": True,
+                    "foo": 1,
+                }
+            )
+        )
+        self.assertFalse(thinking)
+        self.assertEqual(kwargs, {"foo": 1})
+
+    def test_render_chat_signature_no_longer_collides(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "chat_template.jinja"), "w", encoding="utf-8") as f:
+            f.write(
+                "{% if enable_thinking %}THINK{% else %}NOTHINK{% endif %}"
+                "|{{ extra }}"
+            )
+        tmpl = ChatTemplate(d)
+        thinking, kwargs = server._template_args(
+            self._body(chat_template_kwargs={"enable_thinking": False, "extra": "x"})
+        )
+        out = tmpl.render(
+            [{"role": "user", "content": "hi"}],
+            add_generation_prompt=True,
+            enable_thinking=thinking,
+            **kwargs,
+        )
+        self.assertEqual(out, "NOTHINK|x")
+
+
 if __name__ == "__main__":
     unittest.main()
