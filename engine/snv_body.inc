@@ -504,7 +504,10 @@
       int id = 0; float v = 0.f;
       HIP_CHECK(hipMemcpy(&id, d_best_id[dd], 4, hipMemcpyDeviceToHost));
       HIP_CHECK(hipMemcpy(&v, d_best_val[dd], 4, hipMemcpyDeviceToHost));
-      if (v > bestv || (v == bestv && id < best)) { bestv = v; best = id; }
+      // snv-v0.2.2: the per-rank argmax is a LOCAL vocab-shard index; the token id
+      // is dd * VOCAB_L + id. Tie-break on the global id.
+      const int gid = id + dd * VOCAB_L;
+      if (v > bestv || (v == bestv && gid < best)) { bestv = v; best = gid; }
     }
     HIP_CHECK(hipSetDevice(0));
     r.base += C;

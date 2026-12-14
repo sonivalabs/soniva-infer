@@ -899,7 +899,7 @@ async def lifespan(app: FastAPI):
         log.info("engine closed in %.1fs", time.perf_counter() - t0)
 
 
-app = FastAPI(title="soniva-infer", version="0.2.1", lifespan=lifespan)
+app = FastAPI(title="soniva-infer", version="0.2.2", lifespan=lifespan)
 
 
 @app.exception_handler(EngineFailure)

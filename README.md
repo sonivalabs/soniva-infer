@@ -1,17 +1,42 @@
-# soniva-infer v0.2.1
+# soniva-infer v0.2.2
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
 It serves `/v1/chat/completions` and `/v1/completions` over SSE, and greedy decode
 runs the engine's **MTP speculative loop** (K=3 drafter + M=4 target verify) captured
-as **HIP graphs**, reaching **191–214 tok/s** on 128-token generations.
+as **HIP graphs**, reaching **214 tok/s** on 128-token code generations.
 
-v0.2.0 adds **interleaved multi-user serving**: up to `--max-concurrent` requests run
-at once, each user's prefill is sliced so it yields to other users' decode rounds,
-and every session's state (FP8-compressed KV + fixed GDN/PLE state) lives in VRAM so
-a swap is device-to-device instead of PCIe. Everything here is measured on a real
-4× R9700 node; numbers carry the experiment ledger they came from, and anything not
-yet verified is labelled.
+v0.2.2 fixes the greedy token-id defect found in 0.2.1: every cross-rank argmax site
+now adds the vocab-shard offset `rank × VOCAB_L`, so greedy decode emits correct global
+token ids and reaches EOS. Everything here is measured on a real 4× R9700 node; numbers
+carry the experiment ledger they came from, and anything not yet verified is labelled.
+
+### What changed in 0.2.2
+
+- **Greedy decode emitted wrong token ids; fixed.** `VOCAB` is 248320 split into four
+  contiguous 62080-token shards, so a rank's local argmax index `i` is global id
+  `rank × 62080 + i`. The three cross-rank argmax sites in the locked decode kernels
+  (`step()`'s host tail, `k_oneshot_argmax`, `k_oneshot_argmax_m4`) returned `i`
+  without the offset, so any greedy token whose argmax fell outside rank 0's shard was
+  a different, plausible-looking token; greedy then collapsed into repetition and never
+  emitted EOS. The fix is a **three-site asserted surgery in `make_libsoniva.py`**
+  (`apply_argmax_shard_offset`) plus the fourth site in our own `snv_body.inc`
+  (chunked-prefill tail); the locked engine source is untouched (sha `14538a1d…`).
+  Each device site now tracks the winning rank and writes `local + rank × VOCAB_L`,
+  and ties break on the global id instead of the per-shard local id.
+- Measured on the reference node, same prompts, `temperature: 0`, 256 tokens:
+  **6/6 clean EOS stops and 0/6 loops** on each of `chain3` (MTP), `chain0` (no
+  drafter) and `SONIVA_MTP=0` (plain M=1), against **6/6 loops** on the unchanged
+  0.2.1 library (max 8-gram repeat 13–214, never EOS, 0 ids ≥ 62080). Greedy ids now
+  include tokens ≥ 62080 (e.g. 242476 ` Eiff`), and agree with the host full-vocab
+  argmax (temperature 1e-4) over the whole short-prompt output.
+- B=1 round cost is unchanged: 11 × 128-token greedy, median round p50 **16.37 ms**
+  (bandwidth prose), **16.41 ms** (code, 3.54 tok/round, **214.7 tok/s**), **16.47 ms**
+  (chat, 2.06 tok/round). The M=1 and M=4-only paths measure 10.2 ms and 13.9 ms,
+  the same as 0.2.1. Accept length is content-dependent — the pre-fix 2.9–3.05 on chat
+  was an artifact of the degenerate loop (the 0.2.1 control on the same prompt now
+  shows 2.03–3.0 depending on how degenerate each run got).
+- Version strings, `pyproject.toml` and the FastAPI app all report `0.2.2`.
 
 ### What changed in 0.2.1
 
@@ -26,18 +51,14 @@ yet verified is labelled.
   `finish_reason: "error"` instead. `/health` gained an `errored` counter.
   Regression tests: 6 (sanitiser, `_finish` classification, and an end-to-end
   500 for `/v1/chat/completions` non-stream, stream and `/v1/completions`).
-- **Greedy repetition loop: root cause identified, not fixed.** At `temperature: 0`
-  short prompts degenerate into repeated fragments and never emit EOS. The defect is
-  **not** the drafter, the M=4 verify commit or EOS handling: it reproduces with the
-  drafter chain disabled and with MTP off entirely, and the host-sampler path (any
-  `temperature > 0`) is clean. The engine's **cross-rank argmax never adds the
-  vocab-shard offset** `rank × VOCAB_L`, so a greedy token is the winning rank's
-  *local* index — a wrong id whenever the argmax falls outside rank 0's shard (about
-  3–5 % of positions). The fix is three one-line edits in the locked engine source
-  and is deferred to v0.3. See *Limitations* and
-  `lab/experiments/2026-12-13-greedy-mtp-eos-attribution/` for the attribution,
-  the arithmetic proof and the patch spec.
-- Version strings, `pyproject.toml` and the FastAPI app all report `0.2.1`.
+- **Greedy repetition loop: root cause identified here, fixed in 0.2.2.** At
+  `temperature: 0` short prompts degenerated into repeated fragments and never emitted
+  EOS. The defect was **not** the drafter, the M=4 verify commit or EOS handling: it
+  reproduced with the drafter chain disabled and with MTP off entirely, while the
+  host-sampler path (any `temperature > 0`) was clean. The cause was the missing
+  vocab-shard offset in the cross-rank argmax (see *What changed in 0.2.2*).
+  Attribution and fix ledger: internal lab repo, experiments
+  `2026-12-13-greedy-mtp-eos-attribution` and `2026-12-14-greedy-argmax-offset-fix`.
 
 ### What changed in 0.2.0 (vs the v0.1.0 security-audited release)
 
@@ -167,7 +188,7 @@ Two things to know:
 
 ```bash
 # build the image (compiles libsoniva_infer.so for gfx1201; no GPU needed to build)
-docker build -t soniva-infer:0.2.1 .
+docker build -t soniva-infer:0.2.2 .
 
 # run — mount the checkpoint at /models and pass through the GPUs.
 # Device passthrough only: never use --privileged (it grants the container the
@@ -178,7 +199,7 @@ docker run --rm -it \
   -e SONIVA_API_KEY="${SONIVA_API_KEY:-}" \
   -p 127.0.0.1:8000:8000 \
   -v /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4:/models \
-  soniva-infer:0.2.1
+  soniva-infer:0.2.2
 ```
 
 The container binds `0.0.0.0` internally (so `-p` can reach it); the publish
@@ -299,7 +320,7 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   runtime venv: pip/setuptools are upgraded at build time and `tokenizers` is
   installed without its unused `huggingface-hub` dependency (whose `filelock`
   pin has advisories with no Python-3.10 fix). Re-run it with
-  `docker run --rm --entrypoint bash soniva-infer:0.2.1 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
+  `docker run --rm --entrypoint bash soniva-infer:0.2.2 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
 - **Residual risk.** The image runs as root inside the container (ROCm device
   access), and there is no per-request rate limit or request-size cap. Treat it
   as a single-tenant server behind a proxy.
@@ -361,31 +382,21 @@ start; 128-token generations amortize the warm-up (see Limitations).
   start (the chunked prefill does not warm it). 128-token generations reach 191–214.
 - **Sampled requests do not speculate** (the verify pass yields argmax only, so no
   exact rejection sampling).
-- **Greedy (MTP) decode returns wrong token ids: the cross-rank argmax drops the
-  vocab-shard offset.** Measured on the reference node 2026-12-13. `VOCAB` is 248320
-  split into four contiguous 62080-token shards, so a rank's local argmax index `i`
-  is global id `rank × 62080 + i`. The three cross-rank argmax sites (`step()`'s host
-  tail at `tp4_engine_fp8s.hip:5836–5850`, `k_oneshot_argmax` at 2397, and
-  `k_oneshot_argmax_m4` at 3601) all return `i` without the offset. Consequences,
-  measured: **0 of 2048 greedy ids ≥ 62080** across every arm, while the host-sampler
-  path emits ids above it; at the first divergence the host full-vocab argmax and the
-  emitted id differ by exactly `3 × 62080` (248069 → 61829, `</think>` → `.authorization`;
-  242476 → 56236, ` Eiff` → `_lim`), 8 of 8 comparisons. Because BPE ids are ordered by
-  merge frequency, rank 0 wins most positions, so the first 14–31 tokens are correct
-  and read as fluent text; at ~3–5 % of positions the argmax lands in shards 1–3, the
-  emitted token is wrong, and greedy decoding collapses into repetition
-  (`…Final: 4.` ×N, `The_limbs of…`) without reaching EOS. The loop is **not** the
-  drafter or the verify commit: it reproduces 6/6 with the drafter chain disabled
-  (`MTP_CHAIN=0`) and 6/6 with MTP off entirely (`SONIVA_MTP=0`, plain M=1 greedy),
-  while the host-sampler path (temperature 1e-4 … 0.01) is clean **10/10** with EOS at
-  35/43 tokens. Sampling escapes it only because the sampler breaks the tie at the
-  collapse point. The fix is three one-line edits in the locked decode kernels
-  (add `winner_rank × VOCAB_L`; tie-break on global ids) and is deferred to v0.3 —
-  an `snv_body.inc`-only patch would correct the reported ids but leave the drafter
-  chain fed wrong tokens, dropping accept length to 0 (~72 tok/s instead of 185).
-  **Treat greedy (and therefore MTP) as not output-verified until v0.3.** Sampled
-  decode, the default, is unaffected. Attribution:
-  `lab/experiments/2026-12-13-greedy-mtp-eos-attribution/`.
+- **Greedy is correct but not bit-reproducible run-to-run.** The v0.2.2 argmax fix
+  (see *What changed in 0.2.2*) makes greedy emit true global token ids and reach EOS;
+  measured 0/6 loops and 6/6 clean stops on three decode paths, against 6/6 loops on
+  the 0.2.1 library. What remains is the engine's own nondeterminism: the MoE
+  `k_down_idx` atomic order changes logits slightly between runs, so a near-tie can
+  flip a token (two identical greedy runs of the 136-token chat prompt agree for 6
+  tokens, then diverge; the host-sampler path does the same). Greedy output therefore
+  agrees with the host full-vocab argmax (temperature 1e-4) up to the first near-tie —
+  the whole output on the short prompts, 28–30 of 64 tokens on the chat prompt, 64/64
+  on one pair. Sampled decode is unaffected and remains the default.
+- **Accept length is content-dependent.** Post-fix B=1: 3.54 tok/round on a code
+  prompt (214 tok/s), 2.19 on bandwidth prose, 2.06–2.13 on the chat prompt. The
+  pre-fix 2.9–3.05 on chat was inflated by the degenerate repetition loop, not a
+  property of the drafter. The drafter KV is still cold at generation start because
+  the chunked prefill does not warm it (open follow-up).
 - **Engine failures were masked as a clean stop until v0.2.1.** See *What changed in
   0.2.1*: an ABI exception now answers HTTP 500 with a sanitised body instead of
   HTTP 200 / `finish_reason: "stop"` / 0 tokens.
@@ -421,10 +432,44 @@ v0.1 failure mode. Measured: 8 in-flight requests cancelled, process exit in
 
 ## Verification status
 
-Verified on the reference 4× R9700 node (`3764348e…`, library unchanged in 0.2.1):
-**81 tests** (36 hardening incl. 6 engine-failure regressions, 18 reasoning splitter,
-27 C-ABI guards), the FP8 pool probe (swap cost, VRAM, round-trip fidelity), the
-interleave probe, the B=1 MTP regression check, SIGTERM drain, and the 9-session gate.
+Verified on the reference 4× R9700 node. v0.2.2 library **`67a3904b…`** (generated source
+`45b5c5c8…`, locked engine source `14538a1d…` untouched): **81 tests** (36 hardening incl.
+6 engine-failure regressions, 18 reasoning splitter, 27 C-ABI guards), the greedy gate on
+three decode paths, the exactness probes, the B=1 speed gate, the FP8 pool probe, the
+interleave probe, SIGTERM drain, and the 9-session gate.
+
+**v0.2.2 deploy (2026-12-14):** rebuilt `libsoniva_infer.so` (`67a3904b…`, ABI identical —
+29 symbols), Python tree synced, `systemctl restart` → `/health` 200 after 114.7 s with
+`max_concurrent: 8`, `debug: false`, `auth_required: true`, `errored: 0`, `NRestarts=0`,
+ctx 262144; OpenAPI `info.version` 0.2.2; unauthenticated `/v1/models` 401; 81/81 tests on
+the node. Live greedy smoke over the tailnet: `finish: stop`, 17 ids ending in 248046
+(`The Eiffel Tower is an iconic iron lattice structure located in Paris, France.`).
+
+**Greedy gate, v0.2.2 vs v0.2.1 (same prompts, `temperature 0`, thinking off, 256 tokens,
+6 requests per arm):**
+
+| arm | loops | clean EOS | ids ≥ 62080 | max id |
+| --- | ---: | ---: | ---: | ---: |
+| `chain3` (MTP) | **0/6** | **6/6** | 6/6 | 248046 |
+| `chain0` (M=4 verify, no drafter) | **0/6** | **6/6** | 6/6 | 248046 |
+| `SONIVA_MTP=0` (plain M=1) | **0/6** | **6/6** | 6/6 | 248046 |
+| v0.2.1 control, same prompts | **6/6** | 0/6 | 0/6 | 61806 |
+
+**B=1 speed, v0.2.2, 11 × 128-token greedy (median round p50):**
+
+| content | round p50 | tok/round | decode tok/s |
+| --- | ---: | ---: | ---: |
+| bandwidth prose, thinking off | **16.365 ms** | 2.19 | 133.5 |
+| code (Fibonacci) | 16.409 ms | **3.54** | **214.7** |
+| chat (official prompt), thinking off | 16.425 ms | 2.13 | 129.0 |
+| chat, thinking on | 16.469 ms | 2.06 | 124.4 |
+
+The M=1 (10.23 ms) and M=4-only (13.87 ms) paths are unchanged from v0.2.1 (10.21 / 13.95),
+so the round schedule is untouched; the chain3 spread tracks content through MoE routing,
+the same 16.32–16.58 spread v0.2b recorded. On code the fix also *raises* accept length
+3.05 → 3.54 tok/round (+13.5 % throughput); the pre-fix 2.77–3.05 on chat was inflated by
+the degenerate loop. Ledger: internal lab repo, experiment
+`2026-12-14-greedy-argmax-offset-fix`.
 
 **v0.2.1 deploy (2026-12-13):** Python tree synced to the reference node, library untouched,
 `systemctl restart` → `/health` 200 after 120 s with `max_concurrent: 8`,

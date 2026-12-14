@@ -2,9 +2,16 @@
 """Generate src/libsoniva.hip (the soniva-infer C-ABI library) from the locked
 engine source tp4_engine_fp8s.hip by asserted textual surgery.
 
-The locked engine binary and source are never edited. Every replacement asserts
-on an exact string so a drift in the engine source fails loudly instead of
-silently producing a different library.
+The locked engine binary and source are never edited (sha256 asserted below).
+Every replacement asserts on an exact string so a drift in the engine source
+fails loudly instead of silently producing a different library.
+
+v0.2.2: the three cross-rank argmax sites in the locked decode kernels emit the
+winning rank's *local* vocab-shard index, so a greedy token whose argmax falls
+in shard 1..3 wraps into shard 0 (`lab/experiments/2026-12-13-greedy-mtp-eos-
+attribution/`). The surgery below adds `rank * VOCAB_L` at each site and
+tie-breaks on the global id; the fourth site (chunked-prefill tail) lives in our
+own snv_body.inc.
 
   python3 make_libsoniva.py            -> writes libsoniva.hip next to this file
 """
@@ -29,11 +36,137 @@ def must(hay: str, needle: str, what: str) -> int:
     return hay.index(needle)
 
 
+def apply_argmax_shard_offset(src: str) -> str:
+    """v0.2.2 — add the vocab-shard offset at the three locked cross-rank argmax sites.
+
+    VOCAB = 248320 = DSHARD * VOCAB_L; the LM head is sharded contiguously
+    (locked source line 4620), so rank r owns global ids [r*VOCAB_L, (r+1)*VOCAB_L).
+    Each site returns the winning rank's local index; without the offset every
+    greedy token whose argmax lands outside shard 0 wraps into shard 0.
+    Tie-break moves to the global id (the old `vi < bi` compared local ids).
+    """
+
+    # ---- site 1: step() host tail (FIX2 pinned + non-FIX2 blocking loops)
+    old_tail = (
+        "    int best = 0; float bestv = -INFINITY;\n"
+        "    if (FIX2) {\n"
+        "      for (int dd = 0; dd < TP; ++dd) {        // pinned values: no copy on the tail\n"
+        "        const int id = *h_id[dd];\n"
+        "        const float v = *h_val[dd];\n"
+        "        if (v > bestv || (v == bestv && id < best)) { bestv = v; best = id; }\n"
+        "      }\n"
+        "    } else {\n"
+        "      for (int dd = 0; dd < TP; ++dd) {        // vocab-parallel: max over the ranks' local argmax\n"
+        "        HIP_CHECK(hipSetDevice(dd));\n"
+        "        HIP_CHECK(hipStreamSynchronize(g_ar[dd].stream));\n"
+        "        int id = 0; float v = 0.f;\n"
+        "        HIP_CHECK(hipMemcpy(&id, d_best_id[dd], 4, hipMemcpyDeviceToHost));\n"
+        "        HIP_CHECK(hipMemcpy(&v, d_best_val[dd], 4, hipMemcpyDeviceToHost));\n"
+        "        if (v > bestv || (v == bestv && id < best)) { bestv = v; best = id; }\n"
+        "      }\n"
+        "    }\n"
+    )
+    new_tail = (
+        "    int best = 0; float bestv = -INFINITY;\n"
+        "    if (FIX2) {\n"
+        "      for (int dd = 0; dd < TP; ++dd) {        // pinned values: no copy on the tail\n"
+        "        const int id = *h_id[dd] + dd * VOCAB_L;  // snv-v0.2.2: local argmax -> global id\n"
+        "        const float v = *h_val[dd];\n"
+        "        if (v > bestv || (v == bestv && id < best)) { bestv = v; best = id; }\n"
+        "      }\n"
+        "    } else {\n"
+        "      for (int dd = 0; dd < TP; ++dd) {        // vocab-parallel: max over the ranks' local argmax\n"
+        "        HIP_CHECK(hipSetDevice(dd));\n"
+        "        HIP_CHECK(hipStreamSynchronize(g_ar[dd].stream));\n"
+        "        int id = 0; float v = 0.f;\n"
+        "        HIP_CHECK(hipMemcpy(&id, d_best_id[dd], 4, hipMemcpyDeviceToHost));\n"
+        "        HIP_CHECK(hipMemcpy(&v, d_best_val[dd], 4, hipMemcpyDeviceToHost));\n"
+        "        const int gid = id + dd * VOCAB_L;       // snv-v0.2.2: local argmax -> global id\n"
+        "        if (v > bestv || (v == bestv && gid < best)) { bestv = v; best = gid; }\n"
+        "      }\n"
+        "    }\n"
+    )
+    must(src, old_tail, "step() argmax tail")
+    src = src.replace(old_tail, new_tail, 1)
+
+    # ---- site 2: k_oneshot_argmax (drafter chain step feed)
+    old_k1 = (
+        "    const float4 *my = peer_recv[rank] + (size_t)q * TP;\n"
+        "    float bv = mine.x;\n"
+        "    int bi = __float_as_int(mine.y);\n"
+        "    for (int p = 0; p < TP; ++p) {\n"
+        "      const float4 v = (p == rank) ? mine : my[p];\n"
+        "      const int vi = __float_as_int(v.y);\n"
+        "      if (v.x > bv || (v.x == bv && vi < bi)) { bv = v.x; bi = vi; }\n"
+        "    }\n"
+        "    *tokp = bi;              // next chain step's input token, on every rank\n"
+        "    *best_idp = bi;          // this step's draft, for the host at the end of the chain\n"
+        "    *best_valp = bv;\n"
+    )
+    new_k1 = (
+        "    const float4 *my = peer_recv[rank] + (size_t)q * TP;\n"
+        "    float bv = mine.x;\n"
+        "    int bi = __float_as_int(mine.y);\n"
+        "    int bw = rank;           // snv-v0.2.2: winning rank = vocab-shard owner\n"
+        "    for (int p = 0; p < TP; ++p) {\n"
+        "      const float4 v = (p == rank) ? mine : my[p];\n"
+        "      const int vi = __float_as_int(v.y);\n"
+        "      // snv-v0.2.2: tie-break on GLOBAL ids, not per-shard local ids\n"
+        "      if (v.x > bv || (v.x == bv && vi + p * VOCAB_L < bi + bw * VOCAB_L)) {\n"
+        "        bv = v.x; bi = vi; bw = p;\n"
+        "      }\n"
+        "    }\n"
+        "    const int gid = bi + bw * VOCAB_L;   // snv-v0.2.2: local argmax -> global id\n"
+        "    *tokp = gid;             // next chain step's input token, on every rank\n"
+        "    *best_idp = gid;         // this step's draft, for the host at the end of the chain\n"
+        "    *best_valp = bv;\n"
+    )
+    must(src, old_k1, "k_oneshot_argmax gather")
+    src = src.replace(old_k1, new_k1, 1)
+
+    # ---- site 3: k_oneshot_argmax_m4 (M=4 verify commit)
+    old_k4 = (
+        "    const float4 *my = peer_recv[rank] + (size_t)q * TP * 4 + (size_t)row;\n"
+        "    float bv = mine.x;\n"
+        "    int bi = __float_as_int(mine.y);\n"
+        "    for (int p = 0; p < TP; ++p) {\n"
+        "      const float4 v = (p == rank) ? mine : my[(size_t)p * 4];\n"
+        "      const int vi = __float_as_int(v.y);\n"
+        "      if (v.x > bv || (v.x == bv && vi < bi)) { bv = v.x; bi = vi; }\n"
+        "    }\n"
+        "    out_id[row] = bi;\n"
+        "    out_val[row] = bv;\n"
+    )
+    new_k4 = (
+        "    const float4 *my = peer_recv[rank] + (size_t)q * TP * 4 + (size_t)row;\n"
+        "    float bv = mine.x;\n"
+        "    int bi = __float_as_int(mine.y);\n"
+        "    int bw = rank;           // snv-v0.2.2: winning rank = vocab-shard owner\n"
+        "    for (int p = 0; p < TP; ++p) {\n"
+        "      const float4 v = (p == rank) ? mine : my[(size_t)p * 4];\n"
+        "      const int vi = __float_as_int(v.y);\n"
+        "      // snv-v0.2.2: tie-break on GLOBAL ids, not per-shard local ids\n"
+        "      if (v.x > bv || (v.x == bv && vi + p * VOCAB_L < bi + bw * VOCAB_L)) {\n"
+        "        bv = v.x; bi = vi; bw = p;\n"
+        "      }\n"
+        "    }\n"
+        "    out_id[row] = bi + bw * VOCAB_L;   // snv-v0.2.2: local argmax -> global id\n"
+        "    out_val[row] = bv;\n"
+    )
+    must(src, old_k4, "k_oneshot_argmax_m4 gather")
+    src = src.replace(old_k4, new_k4, 1)
+
+    return src
+
+
 def main() -> None:
     src = open(SRC).read()
     sha = hashlib.sha256(src.encode()).hexdigest()
     if sha != SRC_SHA:
         sys.exit(f"locked engine source changed: sha256 {sha} != {SRC_SHA}")
+
+    # ---- 0. v0.2.2 greedy argmax shard-offset fix (three locked kernel sites)
+    src = apply_argmax_shard_offset(src)
 
     # ---- 1. main() -> soniva_setup(), argv out, model_dir in
     old_main = (
