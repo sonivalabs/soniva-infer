@@ -39,6 +39,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import threading
 import time
@@ -105,6 +106,7 @@ class ServingState:
     cancelled: int = 0
     rejected: int = 0
     evicted: int = 0
+    errored: int = 0
     sem: Optional[asyncio.Semaphore] = None
     metrics_path: Optional[str] = None
     # v0.2 admission / session policy
@@ -120,6 +122,34 @@ class ServingState:
 
 
 STATE = ServingState()
+
+
+# ------------------------------------------------------------------- engine errors
+# The engine thread runs the C ABI. Anything it raises — a missing symbol after a
+# Python/lib mismatch, a HIP failure, a bad session handle — is a *server* fault,
+# not a model stop. Until v0.2.1 those exceptions reached the client as HTTP 200
+# with finish_reason "stop" and 0 tokens, indistinguishable from an EOS. They now
+# surface as HTTP 500 with a sanitised body: exception class plus message, with
+# absolute paths and tracebacks stripped.
+_ERR_MAX_CHARS = 300
+_PATH_RE = re.compile(r"/[\w.\-]+(?:/[\w.\-]+)*")
+
+
+def _sanitize_engine_error(text: Optional[str]) -> str:
+    """One short line, no paths, no traceback: safe to hand a remote client."""
+    if not text:
+        return "engine failure"
+    s = " ".join(str(text).split())
+    s = _PATH_RE.sub("<path>", s)
+    return s[:_ERR_MAX_CHARS] or "engine failure"
+
+
+class EngineFailure(Exception):
+    """The engine failed before any token was emitted; answer HTTP 500, not 200."""
+
+    def __init__(self, meta: dict) -> None:
+        super().__init__(meta.get("engine_error") or "engine failure")
+        self.meta = meta
 
 
 class _Metrics:
@@ -671,14 +701,27 @@ class GenerationStream:
     def _finish(self, res, cancelled: bool) -> None:
         prompt_tokens = len(self.prompt_ids)
         completion = len(res.token_ids) if res is not None else 0
-        if cancelled or res is None:
+        # A job the engine thread aborted (rc != 0), or one that never produced a
+        # result at all, is a failure — not a stop. Masking it as "stop" made a
+        # Python/lib mismatch look like the model emitting EOS on token 0.
+        failed = (res is not None and res.rc != 0) or (res is None and not cancelled)
+        if cancelled:
             finish = "cancelled"
-        elif self.stop_hit or res.hit_eos:
+        elif failed:
+            finish = "error"
+        elif self.stop_hit or (res is not None and res.hit_eos):
             finish = "stop"
         elif completion >= self.max_tokens:
             finish = "length"
         else:
             finish = "stop"
+        engine_error = (
+            _sanitize_engine_error(res.error if res is not None else None)
+            if failed
+            else None
+        )
+        if finish == "error":
+            STATE.errored += 1
 
         round_ms = list(res.step_ms) if res is not None else []
         round_tokens = list(res.round_tokens) if res is not None else []
@@ -706,6 +749,7 @@ class GenerationStream:
             "completion_tokens": completion,
             "finish_reason": finish,
             "cancelled": cancelled,
+            "engine_error": engine_error,
             "cache_hit_tokens": res.reused_tokens if res is not None else 0,
             "prefill_delta_tokens": (
                 res.prefill_delta_tokens if res is not None else prompt_tokens
@@ -758,6 +802,9 @@ class GenerationStream:
             self.meta["session_host_bytes"] = _est_session_bytes(hist_len)
         STATE.served += 1
         METRICS.write(self.meta)
+        if finish == "error":
+            log.error("req %s %s user=%s FAILED in engine: %s",
+                      self.rid, self.kind, self.session_key, engine_error)
         log.info(
             "req %s %s user=%s prompt=%d gen=%d finish=%s ttft=%.1fms "
             "cache=%d delta=%d swap=%.1fms rounds=%d tok/round=%.2f "
@@ -852,7 +899,23 @@ async def lifespan(app: FastAPI):
         log.info("engine closed in %.1fs", time.perf_counter() - t0)
 
 
-app = FastAPI(title="soniva-infer", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="soniva-infer", version="0.2.1", lifespan=lifespan)
+
+
+@app.exception_handler(EngineFailure)
+async def _engine_failure_handler(_request: Request, exc: EngineFailure) -> JSONResponse:
+    """A job the engine thread aborted: HTTP 500, sanitised body, never a fake stop."""
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": {
+                "type": "engine_error",
+                "message": exc.meta.get("engine_error") or "engine failure",
+                "code": "engine_failure",
+                "request_id": exc.meta.get("id"),
+            }
+        },
+    )
 
 
 @app.middleware("http")
@@ -905,6 +968,7 @@ async def health() -> dict:
         "cancelled": STATE.cancelled,
         "rejected": STATE.rejected,
         "evicted": STATE.evicted,
+        "errored": STATE.errored,
         "sessions": {
             "count": len(STATE.sessions),
             "max": STATE.max_sessions,
@@ -950,6 +1014,32 @@ def _template_args(body) -> tuple[bool, dict]:
     else:
         enable_thinking = body.enable_thinking
     return enable_thinking, kwargs
+
+
+async def _start_stream(gen: "GenerationStream"):
+    """Pull the first event so an engine failure that emitted no token can be
+    answered as HTTP 500 before the response headers go out.
+
+    Returns ``(first_item, iterator)``. Raises :class:`EngineFailure` when the
+    engine aborted the job (``rc != 0``) before producing a single delta.
+    """
+    agen = gen.__aiter__()
+    try:
+        first = await agen.__anext__()
+    except StopAsyncIteration:
+        first = None
+    meta = gen.meta or {}
+    if first is None and meta.get("finish_reason") == "error":
+        raise EngineFailure(meta)
+    return first, agen
+
+
+async def _replay(first, agen) -> AsyncIterator[tuple[str, str]]:
+    """Re-emit the event pulled by :func:`_start_stream`, then drain the iterator."""
+    if first is not None:
+        yield first
+    async for item in agen:
+        yield item
 
 
 @app.post("/v1/chat/completions")
@@ -1005,6 +1095,8 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         async for _ in gen:
             pass
         meta = gen.meta or {}
+        if meta.get("finish_reason") == "error":
+            raise EngineFailure(meta)
         message = {"role": "assistant", "content": gen.content}
         if gen.reasoning:
             message["reasoning_content"] = gen.reasoning
@@ -1029,11 +1121,13 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
     created = int(time.time())
     rid, model = gen.rid, STATE.model_id
 
+    first, agen = await _start_stream(gen)
+
     async def event_stream() -> AsyncIterator[str]:
         yield _sse(
             _chunk(rid, created, model, {"role": "assistant", "content": ""})
         )
-        async for kind, delta in gen:
+        async for kind, delta in _replay(first, agen):
             if kind == "reasoning":
                 yield _sse(_chunk(rid, created, model, {"reasoning_content": delta}))
             else:
@@ -1111,6 +1205,8 @@ async def completions(body: CompletionRequest, request: Request):
         async for _ in gen:
             pass
         meta = gen.meta or {}
+        if meta.get("finish_reason") == "error":
+            raise EngineFailure(meta)
         choice = {
             "index": 0,
             "text": echo_prefix + gen.text,
@@ -1131,6 +1227,8 @@ async def completions(body: CompletionRequest, request: Request):
     created = int(time.time())
     rid, model = gen.rid, STATE.model_id
 
+    first, agen = await _start_stream(gen)
+
     async def event_stream() -> AsyncIterator[str]:
         if echo_prefix:
             yield _sse(
@@ -1144,7 +1242,7 @@ async def completions(body: CompletionRequest, request: Request):
                     ],
                 }
             )
-        async for _kind, delta in gen:
+        async for _kind, delta in _replay(first, agen):
             yield _sse(
                 {
                     "id": rid,

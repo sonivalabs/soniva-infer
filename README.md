@@ -1,4 +1,4 @@
-# soniva-infer v0.2.0
+# soniva-infer v0.2.1
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
@@ -12,6 +12,32 @@ and every session's state (FP8-compressed KV + fixed GDN/PLE state) lives in VRA
 a swap is device-to-device instead of PCIe. Everything here is measured on a real
 4× R9700 node; numbers carry the experiment ledger they came from, and anything not
 yet verified is labelled.
+
+### What changed in 0.2.1
+
+- **Engine failures are no longer reported as a clean stop.** A job the engine thread
+  aborted — a missing ABI symbol after a Python/lib mismatch, a HIP failure, a bad
+  session handle — used to reach the client as HTTP 200 with
+  `finish_reason: "stop"`, `completion_tokens: 0` and `token_ids: []`,
+  indistinguishable from the model emitting EOS on token 0. It now answers **HTTP
+  500** with a sanitised body (`{"error": {"type": "engine_error", "message": …}}`):
+  exception class plus message, absolute paths and tracebacks stripped, capped at
+  300 chars. A stream that fails *after* tokens have gone out ends with
+  `finish_reason: "error"` instead. `/health` gained an `errored` counter.
+  Regression tests: 6 (sanitiser, `_finish` classification, and an end-to-end
+  500 for `/v1/chat/completions` non-stream, stream and `/v1/completions`).
+- **Greedy repetition loop: root cause identified, not fixed.** At `temperature: 0`
+  short prompts degenerate into repeated fragments and never emit EOS. The defect is
+  **not** the drafter, the M=4 verify commit or EOS handling: it reproduces with the
+  drafter chain disabled and with MTP off entirely, and the host-sampler path (any
+  `temperature > 0`) is clean. The engine's **cross-rank argmax never adds the
+  vocab-shard offset** `rank × VOCAB_L`, so a greedy token is the winning rank's
+  *local* index — a wrong id whenever the argmax falls outside rank 0's shard (about
+  3–5 % of positions). The fix is three one-line edits in the locked engine source
+  and is deferred to v0.3. See *Limitations* and
+  `lab/experiments/2026-12-13-greedy-mtp-eos-attribution/` for the attribution,
+  the arithmetic proof and the patch spec.
+- Version strings, `pyproject.toml` and the FastAPI app all report `0.2.1`.
 
 ### What changed in 0.2.0 (vs the v0.1.0 security-audited release)
 
@@ -141,7 +167,7 @@ Two things to know:
 
 ```bash
 # build the image (compiles libsoniva_infer.so for gfx1201; no GPU needed to build)
-docker build -t soniva-infer:0.1.0 .
+docker build -t soniva-infer:0.2.1 .
 
 # run — mount the checkpoint at /models and pass through the GPUs.
 # Device passthrough only: never use --privileged (it grants the container the
@@ -152,7 +178,7 @@ docker run --rm -it \
   -e SONIVA_API_KEY="${SONIVA_API_KEY:-}" \
   -p 127.0.0.1:8000:8000 \
   -v /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4:/models \
-  soniva-infer:0.1.0
+  soniva-infer:0.2.1
 ```
 
 The container binds `0.0.0.0` internally (so `-p` can reach it); the publish
@@ -273,7 +299,7 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   runtime venv: pip/setuptools are upgraded at build time and `tokenizers` is
   installed without its unused `huggingface-hub` dependency (whose `filelock`
   pin has advisories with no Python-3.10 fix). Re-run it with
-  `docker run --rm --entrypoint bash soniva-infer:0.1.0 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
+  `docker run --rm --entrypoint bash soniva-infer:0.2.1 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
 - **Residual risk.** The image runs as root inside the container (ROCm device
   access), and there is no per-request rate limit or request-size cap. Treat it
   as a single-tenant server behind a proxy.
@@ -335,13 +361,34 @@ start; 128-token generations amortize the warm-up (see Limitations).
   start (the chunked prefill does not warm it). 128-token generations reach 191–214.
 - **Sampled requests do not speculate** (the verify pass yields argmax only, so no
   exact rejection sampling).
-- **Greedy (MTP) decode can fall into a repetition loop on short prompts.** Measured
-  on the reference node 2026-12-13: at `temperature: 0` a 2+2 turn and a one-sentence
-  Eiffel Tower turn both degenerated into repeated fragments (`…Final: 4.` /
-  `The_limbs of the_limbs of…`) while `temperature: 0.7` returned `4` on the same
-  prompt. The sampled path is single-token and clean, so the loop tracks the
-  speculative round (3.0 tok/round at temp 0 vs 1.0 sampled); the cause is not
-  isolated. Treat greedy as unverified for short generations until it is.
+- **Greedy (MTP) decode returns wrong token ids: the cross-rank argmax drops the
+  vocab-shard offset.** Measured on the reference node 2026-12-13. `VOCAB` is 248320
+  split into four contiguous 62080-token shards, so a rank's local argmax index `i`
+  is global id `rank × 62080 + i`. The three cross-rank argmax sites (`step()`'s host
+  tail at `tp4_engine_fp8s.hip:5836–5850`, `k_oneshot_argmax` at 2397, and
+  `k_oneshot_argmax_m4` at 3601) all return `i` without the offset. Consequences,
+  measured: **0 of 2048 greedy ids ≥ 62080** across every arm, while the host-sampler
+  path emits ids above it; at the first divergence the host full-vocab argmax and the
+  emitted id differ by exactly `3 × 62080` (248069 → 61829, `</think>` → `.authorization`;
+  242476 → 56236, ` Eiff` → `_lim`), 8 of 8 comparisons. Because BPE ids are ordered by
+  merge frequency, rank 0 wins most positions, so the first 14–31 tokens are correct
+  and read as fluent text; at ~3–5 % of positions the argmax lands in shards 1–3, the
+  emitted token is wrong, and greedy decoding collapses into repetition
+  (`…Final: 4.` ×N, `The_limbs of…`) without reaching EOS. The loop is **not** the
+  drafter or the verify commit: it reproduces 6/6 with the drafter chain disabled
+  (`MTP_CHAIN=0`) and 6/6 with MTP off entirely (`SONIVA_MTP=0`, plain M=1 greedy),
+  while the host-sampler path (temperature 1e-4 … 0.01) is clean **10/10** with EOS at
+  35/43 tokens. Sampling escapes it only because the sampler breaks the tie at the
+  collapse point. The fix is three one-line edits in the locked decode kernels
+  (add `winner_rank × VOCAB_L`; tie-break on global ids) and is deferred to v0.3 —
+  an `snv_body.inc`-only patch would correct the reported ids but leave the drafter
+  chain fed wrong tokens, dropping accept length to 0 (~72 tok/s instead of 185).
+  **Treat greedy (and therefore MTP) as not output-verified until v0.3.** Sampled
+  decode, the default, is unaffected. Attribution:
+  `lab/experiments/2026-12-13-greedy-mtp-eos-attribution/`.
+- **Engine failures were masked as a clean stop until v0.2.1.** See *What changed in
+  0.2.1*: an ABI exception now answers HTTP 500 with a sanitised body instead of
+  HTTP 200 / `finish_reason: "stop"` / 0 tokens.
 - **Long context costs quadratically in prefill.** At 262144 tokens prefill is
   4.94 ms/token (1274 s for 258002 tokens) against 2.94 ms/token at 64K, because the
   per-chunk score buffers are written and re-read (≈824 GB of traffic per rank). Decode
@@ -374,9 +421,19 @@ v0.1 failure mode. Measured: 8 in-flight requests cancelled, process exit in
 
 ## Verification status
 
-Verified on the reference 4× R9700 node (`3764348e…`): 34 tests (23 hardening + 11
-reasoning splitter), the FP8 pool probe (swap cost, VRAM, round-trip fidelity), the
+Verified on the reference 4× R9700 node (`3764348e…`, library unchanged in 0.2.1):
+**81 tests** (36 hardening incl. 6 engine-failure regressions, 18 reasoning splitter,
+27 C-ABI guards), the FP8 pool probe (swap cost, VRAM, round-trip fidelity), the
 interleave probe, the B=1 MTP regression check, SIGTERM drain, and the 9-session gate.
+
+**v0.2.1 deploy (2026-12-13):** Python tree synced to the reference node, library untouched,
+`systemctl restart` → `/health` 200 after 120 s with `max_concurrent: 8`,
+`debug: false`, `auth_required: true`, `errored: 0`, `NRestarts=0`; 81/81 tests on the
+node; live sampled chat returns `\n\n4` / `finish: stop` and the SSE stream is intact.
+The library is unchanged, so the greedy MTP round cannot move: same-day checks measured
+**16.26–16.40 ms p50** (2.3–2.9 tok/round, 140–195 tok/s, prompt-dependent) at B=1,
+against the ≤ 16.4 ms gate — the upper end sits on the bar, not under it, which is the
+engine's own run-to-run spread. This release changes only the HTTP layer.
 
 **The gate (2026-12-12):** 4 buddies + 4 agent swarms (5.8K–23.2K tokens) + one ~64K
 cold prefill, all fired at once behind `--max-concurrent 4` and

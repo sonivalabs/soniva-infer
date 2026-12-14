@@ -107,6 +107,7 @@ class GenResult:
     cancelled: bool = False
     hit_eos: bool = False
     rc: int = 0
+    error: Optional[str] = None   # set when the engine thread raised (rc != 0)
     session: Optional[int] = None
     reused_tokens: int = 0
     prefill_delta_tokens: int = 0
@@ -387,11 +388,13 @@ class SonivaEngine:
         except EngineError as exc:
             job.res.rc = -1
             job.error = str(exc)
+            job.res.error = job.error
             log.warning("job %s failed: %s", job.session_key, exc)
             self._finish(job)
         except BaseException as exc:  # a library crash must not take the scheduler down
             job.res.rc = -1
             job.error = f"{type(exc).__name__}: {exc}"
+            job.res.error = job.error
             log.exception("job %s raised", job.session_key)
             self._finish(job)
 

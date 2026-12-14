@@ -24,7 +24,7 @@ from fastapi import HTTPException  # noqa: E402
 from jinja2.exceptions import SecurityError  # noqa: E402
 
 from soniva_infer import server  # noqa: E402
-from soniva_infer.binding import load_sampling  # noqa: E402
+from soniva_infer.binding import GenResult, load_sampling  # noqa: E402
 from soniva_infer.tokenizer import ChatTemplate  # noqa: E402
 
 
@@ -323,6 +323,182 @@ class ChatTemplateKwargsTest(unittest.TestCase):
             **kwargs,
         )
         self.assertEqual(out, "NOTHINK|x")
+
+
+class EngineFailureSurfaceTest(unittest.TestCase):
+    """An engine/ABI exception must not be reported as a clean stop.
+
+    Regression seen on the reference 4x R9700 node (2026-12-13): a v0.2.0 Python
+    against a v0.2a library raised ``AttributeError: undefined symbol:
+    soniva_prefill_begin`` on the engine thread, and the request came back as
+    HTTP 200 with ``finish_reason: "stop"``, ``completion_tokens: 0`` and
+    ``token_ids: []`` — indistinguishable from the model emitting EOS on token 0.
+    v0.2.1 answers HTTP 500 with a sanitised body instead.
+    """
+
+    def test_sanitizer_strips_paths_and_newlines(self):
+        raw = (
+            "AttributeError: undefined symbol: soniva_prefill_begin\n"
+            "  File \"/opt/example/lib/python/site-packages/x/binding.py\", line 1"
+        )
+        msg = server._sanitize_engine_error(raw)
+        self.assertNotIn("/opt", msg)
+        self.assertNotIn("\n", msg)
+        self.assertIn("undefined symbol", msg)
+
+    def test_sanitizer_is_bounded(self):
+        msg = server._sanitize_engine_error("x" * 5000)
+        self.assertEqual(len(msg), 300)
+
+    def test_sanitizer_handles_empty(self):
+        self.assertEqual(server._sanitize_engine_error(None), "engine failure")
+        self.assertEqual(server._sanitize_engine_error("   "), "engine failure")
+
+    def test_finish_marks_engine_failure(self):
+        """_finish must say "error", not "stop", when the job returned rc != 0."""
+        gen = server.GenerationStream(
+            types.SimpleNamespace(),
+            [1, 2, 3],
+            temperature=0.0,
+            top_p=1.0,
+            top_k=0,
+            repetition_penalty=1.0,
+            seed=0,
+            max_tokens=8,
+            stop=[],
+            ignore_eos=False,
+            kind="chat",
+        )
+        res = GenResult()
+        res.rc = -1
+        res.error = "AttributeError: undefined symbol: soniva_prefill_begin"
+        gen._finish(res, cancelled=False)
+        self.assertEqual(gen.meta["finish_reason"], "error")
+        self.assertIn("undefined symbol", gen.meta["engine_error"])
+        self.assertEqual(gen.meta["completion_tokens"], 0)
+
+    def test_finish_keeps_eos_as_stop(self):
+        """A zero-token stop is still a stop when the engine reported success."""
+        gen = server.GenerationStream(
+            types.SimpleNamespace(),
+            [1, 2, 3],
+            temperature=0.0,
+            top_p=1.0,
+            top_k=0,
+            repetition_penalty=1.0,
+            seed=0,
+            max_tokens=8,
+            stop=[],
+            ignore_eos=False,
+            kind="chat",
+        )
+        res = GenResult()
+        res.hit_eos = True
+        gen._finish(res, cancelled=False)
+        self.assertEqual(gen.meta["finish_reason"], "stop")
+        self.assertIsNone(gen.meta["engine_error"])
+
+    def test_non_stream_request_is_500(self):
+        """End-to-end: a failing engine answers 500, not 200 with a fake stop."""
+        import asyncio
+
+        import httpx
+
+        async def go():
+            old = (server.STATE.engine, server.STATE.tokenizer, server.STATE.sem,
+                   server.STATE.sessions, server.STATE.active_keys, server.API_KEY)
+            server.STATE.engine = _FailingEngine()
+            server.STATE.tokenizer = _StreamStubTokenizer()
+            server.STATE.sem = asyncio.Semaphore(1)
+            server.STATE.sessions = {}
+            server.STATE.active_keys = set()
+            server.API_KEY = None
+            try:
+                transport = httpx.ASGITransport(app=server.app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+                    body = {
+                        "model": "qwen",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 8,
+                        "temperature": 0,
+                    }
+                    r = await c.post("/v1/chat/completions", json=body)
+                    rs = await c.post(
+                        "/v1/chat/completions", json={**body, "stream": True}
+                    )
+                    rc = await c.post("/v1/completions", json={"prompt": "hi", "max_tokens": 8})
+                    return r, rs, rc
+            finally:
+                (server.STATE.engine, server.STATE.tokenizer, server.STATE.sem,
+                 server.STATE.sessions, server.STATE.active_keys, server.API_KEY) = old
+
+        r, rs, rc = asyncio.run(go())
+        for resp in (r, rs, rc):
+            self.assertEqual(resp.status_code, 500, resp.text)
+            err = resp.json()["error"]
+            self.assertEqual(err["type"], "engine_error")
+            self.assertIn("undefined symbol", err["message"])
+            self.assertNotIn("/opt", err["message"])
+
+
+class _StreamStubTokenizer:
+    vocab_size = 100
+    eos_ids = [2]
+    generation_defaults = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
+
+    def render_chat(self, messages, tools=None, add_generation_prompt=True,
+                    enable_thinking=True, **kwargs):
+        return "hi"
+
+    def encode(self, text, add_special_tokens=False):
+        return [1, 2, 3]
+
+    def decode(self, ids):
+        return "x"
+
+    def new_stream(self):
+        return _StreamStubDetok()
+
+
+class _StreamStubDetok:
+    def push(self, tid):
+        return ""
+
+    def flush(self):
+        return ""
+
+
+class _FailingEngine:
+    """Every generate() call fails on the engine thread with an ABI error."""
+
+    ctx = 4096
+    vocab = 100
+    version = "stub-0.2.1"
+    pos = 0
+    init_s = 0.0
+    active_jobs = 0
+    has_sessions = True
+
+    def pool_stats(self):
+        return {"committed_bytes": 0, "budget_bytes": 1, "tokens": 0}
+
+    def generate(self, prompt_ids, *, on_end=None, on_token=None, **kwargs):
+        import concurrent.futures
+
+        res = GenResult()
+        res.rc = -1
+        res.error = (
+            "AttributeError: undefined symbol: soniva_prefill_begin "
+            "(/opt/example/lib/libsoniva_infer.so)"
+        )
+        if on_end is not None:
+            on_end(res)
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        fut.set_result(res)
+        return fut
+
+    def cancel(self):
+        pass
 
 
 if __name__ == "__main__":
