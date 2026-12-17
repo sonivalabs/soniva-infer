@@ -1,4 +1,4 @@
-# soniva-infer v0.2.5
+# soniva-infer v0.2.6
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
@@ -10,6 +10,37 @@ v0.2.2 fixes the greedy token-id defect found in 0.2.1: every cross-rank argmax 
 now adds the vocab-shard offset `rank × VOCAB_L`, so greedy decode emits correct global
 token ids and reaches EOS. Everything here is measured on a real 4× R9700 node; numbers
 carry the experiment ledger they came from, and anything not yet verified is labelled.
+
+### What changed in 0.2.6
+
+- **Idle-TTL session sweeper.** Stale sessions never expired on their own: after
+  41 h uptime the reference node's `/health` showed **16/16 session slots pinned**
+  (27.13 / 27.92 GB host RAM, 6.78 / 6.98 GB VRAM KV), including two-day-old
+  smoke-test sessions. A background asyncio task (started/stopped in the FastAPI
+  lifespan) now destroys any session whose `last_used` exceeds
+  **`SONIVA_SESSION_IDLE_TTL_S`** (default `1800` s / 30 min; `0` disables) on an
+  interval of **`SONIVA_SESSION_SWEEP_INTERVAL_S`** (default `60` s), freeing both
+  its VRAM KV slot and its host-RAM pool bytes. A session with a request in flight,
+  queued at the admission gate, or already selected as an eviction victim is never
+  swept. Engine sessions the table lost track of (a cancelled first-turn request
+  leaves its library session behind) are reclaimed after two quiet idle sweeps.
+  `/health` gains `sessions.idle_ttl_s` and `sessions.swept`.
+- **Client-disconnect cancellation.** Closing a client tab during a long
+  prefill/decode used to leave an orphaned `inflight: 1 / active_jobs: 1` job
+  holding the GPUs at 100 % (`cancelled: 0`): the library's cooperative
+  `soniva_cancel` flag only reaches prefill (`SONIVA_REQ_STEP` never checks it),
+  and the binding's decode loop never looked at the job's cancel event. The decode
+  loop now stops at the next round boundary when the request's event is set, and
+  `SonivaEngine.cancel_job(event)` raises the library flag only when the cancelled
+  request is the sole in-flight prefill — under concurrency the global flag could
+  abort *another* request's prefill slice. On the server side, SSE `GeneratorExit`,
+  uvicorn task cancellation and the 50 ms `is_disconnected` poller all abort the
+  engine job, release the admission grant on the same tick and count `cancelled`,
+  with `inflight` / `active_jobs` / `reserved_bytes` returning to 0. Both SSE
+  routes close the generation iterator deterministically (`await agen.aclose()`)
+  on disconnect instead of waiting for GC.
+- Version strings, `pyproject.toml` and the FastAPI app report `0.2.6`. Python only —
+  `libsoniva_infer.so` and the engine source are untouched.
 
 ### What changed in 0.2.5
 
@@ -239,6 +270,14 @@ eviction and admits it. Victims are destroyed only once the reservation is certa
 to fit; a session with a request in flight is never evicted, and a session runs at
 most one request at a time.
 
+A background sweeper destroys any session left idle beyond `SONIVA_SESSION_IDLE_TTL_S`
+(default 1800 s, `0` disables), freeing its VRAM region and host-RAM pool bytes; a
+session with a request in flight or queued at admission is never swept, and the
+counters show up as `sessions.idle_ttl_s` / `sessions.swept` in `/health`. A client
+that disconnects (SSE close, aborted request) has its engine job stopped at the next
+decode round / prefill slice, its admission grant released immediately, and the turn
+counted under `cancelled`.
+
 On a request the server:
 
 1. binds the user's session — quantising the previously hot one into its pool region
@@ -294,7 +333,7 @@ Two things to know:
 
 ```bash
 # build the image (compiles libsoniva_infer.so for gfx1201; no GPU needed to build)
-docker build -t soniva-infer:0.2.5 .
+docker build -t soniva-infer:0.2.6 .
 
 # run — mount the checkpoint at /models and pass through the GPUs.
 # Device passthrough only: never use --privileged (it grants the container the
@@ -305,7 +344,7 @@ docker run --rm -it \
   -e SONIVA_API_KEY="${SONIVA_API_KEY:-}" \
   -p 127.0.0.1:8000:8000 \
   -v /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4:/models \
-  soniva-infer:0.2.5
+  soniva-infer:0.2.6
 ```
 
 The container binds `0.0.0.0` internally (so `-p` can reach it); the publish
@@ -353,6 +392,8 @@ venv/bin/soniva-infer serve \
 | `SONIVA_SLICE_TOK` | 64 | tokens per prefill slice when more than one request is active. Lower = fairer decode (32 gave a 369 ms worst stall), higher = faster prefill (128 cost +21 % prefill for 454 ms inter-round) |
 | `SONIVA_TOKEN_TIMEOUT` | 600 | seconds with no token before a request is aborted; must exceed the longest prefill |
 | `SONIVA_SCORE_CACHE_TOKENS` | 16384 | resident attention score-buffer size (151 MB/card at 16384); longer prompts use a transient buffer shared by all live prefill runs and freed when they finish |
+| `SONIVA_SESSION_IDLE_TTL_S` | 1800 | seconds a session may sit idle before the background sweeper destroys it (VRAM KV + host RAM pool); `0` disables sweeping. Reported as `sessions.idle_ttl_s` in `/health` |
+| `SONIVA_SESSION_SWEEP_INTERVAL_S` | 60 | seconds between idle sweeps (minimum 1) |
 
 At 262144 the KV cache is 3.0 GiB/card plus up to 2.2 GiB of transient score
 buffers during a full-window prefill (~21 min), so set `SONIVA_TOKEN_TIMEOUT`
@@ -429,7 +470,7 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   runtime venv: pip/setuptools are upgraded at build time and `tokenizers` is
   installed without its unused `huggingface-hub` dependency (whose `filelock`
   pin has advisories with no Python-3.10 fix). Re-run it with
-  `docker run --rm --entrypoint bash soniva-infer:0.2.5 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
+  `docker run --rm --entrypoint bash soniva-infer:0.2.6 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
 - **Residual risk.** The image runs as root inside the container (ROCm device
   access), and there is no per-request rate limit or request-size cap. Treat it
   as a single-tenant server behind a proxy.
@@ -608,6 +649,20 @@ v0.1 failure mode. Measured: 8 in-flight requests cancelled, process exit in
 **7.0 s**, VRAM back to 59 MB/card 3 s later.
 
 ## Verification status
+
+**v0.2.6 (2026-12-17):** Python only — `libsoniva_infer.so` unchanged (`11924f70…`,
+mtime and md5 identical before and after the deploy) and the locked engine source
+untouched. **185/185 tests** on the reference node (27 C-ABI guards, 19 admission,
+42 hardening, 12 lifecycle, 18 reasoning, 7 session isolation, 60 tool-call), 158
+with the same suite on a controller without the library. `systemctl restart
+soniva-infer` → engine ready in 113.6 s, `/health` 200, `NRestarts=0`, OpenAPI
+`info.version` `0.2.6`, `max_concurrent: 8`, `debug: false`, `tool_calls: true`,
+`sessions.idle_ttl_s: 1800`, `sessions.swept: 0`. Live smoke through the endpoint:
+
+| case | result |
+| --- | --- |
+| disconnect mid-stream | client closed the socket 0.27 s after the first byte; `/health` 0.11 s later showed `cancelled: 1`, `inflight: 0`, `active_jobs: 0`, `reserved_bytes: 0`; journal `finish=cancelled … wall=270ms`; `rocm-smi` 1 s after the abort: 3 % use, 17–19 W/card |
+| idle-TTL sweep (temporary `SONIVA_SESSION_IDLE_TTL_S=5`, interval 2 s) | after one turn `sessions: 1`, `host_bytes: 795 911 680`; 10 s idle later `sessions: 0`, `host_bytes: 0`, `swept: 1`; journal `swept session anon#… (handle 1, hist 20, ~0.7 GiB host, rank 1)`. Env restored to 1800 / 60 and the service restarted afterwards |
 
 **v0.2.5 (2026-12-16):** Python only — `libsoniva_infer.so` unchanged (`11924f70…`,
 mtime and md5 identical before and after the deploy) and the locked engine source

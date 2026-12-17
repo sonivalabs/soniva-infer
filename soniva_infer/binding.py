@@ -480,6 +480,17 @@ class SonivaEngine:
                 return
 
     def _decode(self, job: "_Job") -> None:
+        if job.cancel is not None and job.cancel.is_set():
+            # The library's cooperative cancel (`soniva_cancel`) only reaches
+            # PREFILL_SLICE / prefill requests — SONIVA_REQ_STEP never checks the
+            # flag.  A client that disconnected during decode therefore used to
+            # leave the job decoding to max_tokens/EOS on the GPU with nobody
+            # listening (observed 2026-12-17: orphaned `active_jobs: 1` at 100 %).
+            # Stop at the round boundary instead.
+            job.res.cancelled = True
+            job.res.t_end = time.perf_counter()
+            self._finish(job)
+            return
         self._bind(job)
         cfg = SamplingCfg(
             temperature=job.temperature,
@@ -527,6 +538,11 @@ class SonivaEngine:
                 rc = self._lib.soniva_step_rewind(kept)
                 if rc != 0:
                     log.warning("soniva_step_rewind(%d) rc=%d", kept, rc)
+            self._finish(job)
+            return
+        if job.cancel is not None and job.cancel.is_set():
+            # Disconnect / stop-string hit mid-decode: stop before the next round.
+            job.res.cancelled = True
             self._finish(job)
 
     def _finish(self, job: "_Job") -> None:
@@ -589,6 +605,24 @@ class SonivaEngine:
         """
         if self.has_sessions:
             self._lib.soniva_cancel()
+
+    def cancel_job(self, cancel: threading.Event) -> None:
+        """Cancel one request: set its own event, and raise the library flag only
+        when that request is the sole in-flight prefill.
+
+        Under concurrency the library's ``soniva_cancel`` flag is global: setting
+        it while several jobs have resumable prefills would abort whichever slice
+        runs next, not necessarily this request.  Every job already checks its
+        own event between decode rounds, prefill slices and before starting, so
+        setting the event is enough; the library flag only lowers latency for an
+        exclusive prefill (its chunk boundary can be a full 256-token slice).
+        """
+        cancel.set()
+        active = list(self._active)
+        if len(active) == 1:
+            job = active[0]
+            if job.cancel is cancel and job.state == "prefill" and self.has_sessions:
+                self._lib.soniva_cancel()
 
     def reset(self) -> concurrent.futures.Future:
         return self._submit(self._lib.soniva_reset)

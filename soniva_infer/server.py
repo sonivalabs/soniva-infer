@@ -34,9 +34,19 @@ Design (v0.2):
   ``asyncio.Queue`` via ``call_soon_threadsafe``; uvicorn only wakes to
   detokenize and write an SSE frame, so HTTP overhead does not enter the
   inter-token interval;
-* cancellation sets a ``threading.Event`` checked between decode steps **and**
-  the library's cooperative prefill cancel, so a cancelled request stops within
-  one 256-token chunk instead of after a 21-minute prefill;
+* cancellation sets the request's ``threading.Event``, which the binding checks
+  between decode rounds and between prefill slices, and raises the library's
+  cooperative prefill cancel only when the cancelled request is the sole
+  in-flight prefill (``cancel_job``), so a cancelled request stops within one
+  round / 256-token chunk instead of after a 21-minute prefill;
+* client disconnects — SSE ``GeneratorExit``, uvicorn task cancellation, or the
+  ``is_disconnected`` poller — abort the engine job, release the admission grant
+  at once and count in ``cancelled`` without leaking ``inflight`` /
+  ``active_jobs`` / ``reserved_bytes``;
+* a background sweeper destroys sessions idle longer than
+  ``SONIVA_SESSION_IDLE_TTL_S`` (default 1800 s, 0 disables) so scattered client
+  conversations cannot pin every slot forever, and reclaims engine sessions the
+  table lost track of (a cancelled first-turn request);
 * a ``<think>…</think>`` block in the generation is split out into an OpenAI-style
   ``reasoning_content`` delta (``reasoning.py``), so a thinking-on client that
   re-sends both fields reproduces the generated prefix and keeps the session
@@ -67,7 +77,7 @@ import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncGenerator, AsyncIterator, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -229,6 +239,23 @@ _SESS_SMALL_TOKENS = 4096   # a slot at or below this is a "tiny utility" slot
 HOT_WINDOW_S = float(os.environ.get("SONIVA_SESSION_HOT_S", "900"))
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except ValueError:
+        log.warning("invalid %s=%r; using %s", name, os.environ.get(name), default)
+        return default
+
+
+# Idle-TTL session sweeper (v0.2.6): a background task destroys any session
+# unused for longer than SESSION_IDLE_TTL_S — freeing its VRAM KV slot and host
+# RAM pool bytes — so scattered client conversations cannot pin all slots
+# forever (measured 2026-12-17: 16/16 slots held after 41 h uptime, including
+# two-day-old smoke-test sessions).  SONIVA_SESSION_IDLE_TTL_S=0 disables.
+SESSION_IDLE_TTL_S = _env_float("SONIVA_SESSION_IDLE_TTL_S", 1800.0)
+SESSION_SWEEP_INTERVAL_S = max(1.0, _env_float("SONIVA_SESSION_SWEEP_INTERVAL_S", 60.0))
+
+
 # --------------------------------------------------------------------------- state
 @dataclass
 class SessionInfo:
@@ -260,6 +287,7 @@ class ServingState:
     evicted: int = 0
     errored: int = 0
     refused: int = 0
+    swept: int = 0
     sem: Optional[asyncio.Semaphore] = None
     metrics_path: Optional[str] = None
     # v0.2 admission / session policy
@@ -276,6 +304,11 @@ class ServingState:
     admission: Optional[Any] = None
     stopping: bool = False
     drain_reason: str = ""
+    # handle -> (last_used_ms, sightings): engine sessions the table does not
+    # track (a cancelled first-turn request creates a library session the server
+    # never records) are destroyed after two clean idle sweeps.
+    orphan_seen: dict = field(default_factory=dict)
+    sweeper: Optional[Any] = None
 
 
 STATE = ServingState()
@@ -675,16 +708,22 @@ def _plan_eviction(
     return None
 
 
-async def _destroy_victims(victims: list) -> None:
-    """Destroy evicted sessions on the engine thread, then drop them from the table."""
+async def _destroy_victims(victims: list, *, counter: str = "evicted") -> None:
+    """Destroy victims on the engine thread, then drop them from the table.
+
+    ``counter`` names the /health counter to bump and the log verb: ``evicted``
+    for admission-driven victims, ``swept`` for the idle-TTL sweeper.
+    """
     eng = STATE.engine
+    verb = "swept" if counter == "swept" else "evicted"
     for key, info in victims:
         try:
             if eng is not None:
                 await asyncio.wrap_future(eng.session_destroy(info.handle))
-            STATE.evicted += 1
+            setattr(STATE, counter, getattr(STATE, counter) + 1)
             log.info(
-                "evicted session %s (handle %d, hist %d, ~%.1f GiB host, rank %d)",
+                "%s session %s (handle %d, hist %d, ~%.1f GiB host, rank %d)",
+                verb,
                 key,
                 info.handle,
                 info.hist_len,
@@ -692,10 +731,124 @@ async def _destroy_victims(victims: list) -> None:
                 _evict_rank(info, time.monotonic())[0],
             )
         except Exception:
-            log.exception("evicting session %s failed", key)
+            log.exception("%s session %s failed", verb, key)
         finally:
             if STATE.sessions.get(key) is info:
                 STATE.sessions.pop(key, None)
+
+
+async def _sweep_orphan_sessions(eng, ttl: float, busy: set) -> int:
+    """Destroy engine sessions the server's table no longer knows about.
+
+    A generation cancelled before its first token leaves the library session it
+    created behind (the table records a slot only on a completed turn), pinning
+    a library session slot and its VRAM/host region.  Such a handle is reclaimed
+    only when the engine is fully idle, no session key is active or queued, the
+    handle's ``last_used`` has been stale for at least ``min(ttl, 600)`` s by the
+    library's own monotonic clock (same ``CLOCK_MONOTONIC`` epoch as
+    ``time.monotonic``), and it has been seen untracked with the same
+    ``last_used`` on two consecutive sweeps.  Handle 0 is the library's
+    pre-created default slot and is never touched.
+    """
+    if busy or eng.active_jobs:
+        return 0
+    if not (getattr(eng, "has_sessions", False)
+            and hasattr(eng, "session_lru") and hasattr(eng, "session_stats")):
+        return 0
+    try:
+        handles = await asyncio.wrap_future(eng.session_lru(64))
+    except Exception:
+        return 0
+    seen = STATE.orphan_seen
+    min_stale_ms = min(ttl, 600.0) * 1000.0
+    now_ms = time.monotonic() * 1000.0
+    swept = 0
+    for raw in handles:
+        h = int(raw)
+        if h == 0 or any(info.handle == h for info in STATE.sessions.values()):
+            if h in seen:
+                seen.pop(h, None)
+            continue
+        try:
+            st = await asyncio.wrap_future(eng.session_stats(h))
+        except Exception:
+            seen.pop(h, None)
+            continue
+        last = int(st.get("last_used_ms", 0))
+        if now_ms - last < min_stale_ms:
+            seen[h] = (last, 1)
+            continue
+        prev = seen.get(h)
+        if prev is None or prev[0] != last:
+            seen[h] = (last, 1)
+            continue
+        # Second clean sweep with unchanged last_used: an orphan, not a live slot.
+        try:
+            await asyncio.wrap_future(eng.session_destroy(h))
+            STATE.swept += 1
+            swept += 1
+            log.info(
+                "%s orphan engine session handle=%d (hist %s, last_used_ms %d)",
+                "swept",
+                h,
+                st.get("hist_len"),
+                last,
+            )
+        except Exception:
+            log.exception("destroying orphan session %d failed", h)
+        finally:
+            seen.pop(h, None)
+    return swept
+
+
+async def _sweep_idle_sessions(ttl_s: Optional[float] = None) -> int:
+    """Reclaim idle sessions: TTL-expired slots plus untracked engine orphans.
+
+    A tracked session whose ``last_used`` exceeds ``SESSION_IDLE_TTL_S`` is
+    destroyed on the engine thread (freeing its VRAM KV region and host RAM
+    pool bytes) and dropped from the table.  A session with a request in flight
+    or queued at the admission gate, or one already selected as an eviction
+    victim, is never swept.  ``ttl_s=0`` disables the sweep.  Returns the number
+    of sessions reclaimed.
+    """
+    ttl = SESSION_IDLE_TTL_S if ttl_s is None else float(ttl_s)
+    eng = STATE.engine
+    if eng is None or ttl <= 0 or STATE.stopping:
+        return 0
+    now = time.monotonic()
+    busy = set(STATE.active_keys)
+    gate = STATE.admission
+    if gate is not None:
+        busy |= gate.pending_keys()
+    victims = []
+    for key, info in list(STATE.sessions.items()):
+        if info.evicting or key in busy:
+            continue
+        if now - info.last_used > ttl:
+            info.evicting = True
+            victims.append((key, info))
+    await _destroy_victims(victims, counter="swept")
+    swept = len(victims)
+    if getattr(eng, "has_sessions", False):
+        swept += await _sweep_orphan_sessions(eng, ttl, busy)
+    if swept:
+        log.info("idle sweep: reclaimed %d session(s) (ttl=%.0fs)", swept, ttl)
+    return swept
+
+
+async def _session_sweep_loop() -> None:
+    """Background idle-TTL sweeper task, started/stopped by the lifespan."""
+    while True:
+        try:
+            await asyncio.sleep(SESSION_SWEEP_INTERVAL_S)
+        except asyncio.CancelledError:
+            return
+        try:
+            await _sweep_idle_sessions()
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            log.exception("idle session sweep failed")
 
 
 @dataclass
@@ -738,6 +891,10 @@ class AdmissionGate:
 
     def waiting(self) -> int:
         return len(self._waiters)
+
+    def pending_keys(self) -> set:
+        """Session keys of queued waiters (their admission grant is pending)."""
+        return {w.session_key for w in self._waiters}
 
     async def acquire(self, reservation: Reservation, session_key: str) -> Grant:
         """Wait for a FIFO admission grant for `reservation`.
@@ -1066,7 +1223,7 @@ class GenerationStream:
         self.rid = f"{'chatcmpl' if kind == 'chat' else 'cmpl'}-{uuid.uuid4().hex[:24]}"
         self.t_request = time.perf_counter()
 
-    async def __aiter__(self) -> AsyncIterator[tuple[str, str]]:
+    async def __aiter__(self) -> AsyncGenerator[tuple[str, str], None]:
         """Yield ``("reasoning"|"content", text)`` deltas."""
         loop = asyncio.get_running_loop()
         q: "asyncio.Queue[tuple]" = asyncio.Queue()
@@ -1084,22 +1241,35 @@ class GenerationStream:
 
         eos = () if self.ignore_eos else tuple(_tok().eos_ids)
 
-        async def watch_disconnect() -> None:
-            """Poll the socket so a mid-stream close cancels within ~50 ms.
+        def abort_engine() -> None:
+            """Stop this request's engine job — never another request's.
 
-            Cancellation reaches the engine twice: the ``cancel`` event stops the
-            decode loop between rounds, and ``soniva_cancel`` aborts an in-flight
-            prefill at the next 256-token chunk boundary.
+            The request's own ``cancel`` event is checked by the binding between
+            decode rounds, between prefill slices and before the job starts; the
+            library's global prefill flag is raised only when this request is the
+            sole in-flight prefill (``SonivaEngine.cancel_job``).  A stub engine
+            without ``cancel_job`` falls back to the event + global ``cancel()``.
             """
+            cancel_job = getattr(engine, "cancel_job", None)
+            if cancel_job is not None:
+                try:
+                    cancel_job(cancel)
+                    return
+                except Exception:
+                    log.exception("engine.cancel_job raised")
+            cancel.set()
+            try:
+                engine.cancel()
+            except Exception:
+                log.exception("engine.cancel on disconnect raised")
+
+        async def watch_disconnect() -> None:
+            """Poll the socket so a mid-stream close cancels within ~50 ms."""
             try:
                 while True:
                     await asyncio.sleep(0.05)
                     if await self.request.is_disconnected():
-                        cancel.set()
-                        try:
-                            engine.cancel()
-                        except Exception:
-                            log.exception("engine.cancel on disconnect raised")
+                        abort_engine()
                         loop.call_soon_threadsafe(q.put_nowait, ("disconnect", None))
                         return
             except asyncio.CancelledError:
@@ -1206,8 +1376,7 @@ class GenerationStream:
                 except asyncio.TimeoutError:
                     log.warning("req %s: no token for %.0fs, aborting", self.rid, TOKEN_TIMEOUT)
                     cancelled = True
-                    cancel.set()
-                    engine.cancel()
+                    abort_engine()
                     break
                 if item[0] == "end":
                     res = item[1]
@@ -1227,12 +1396,17 @@ class GenerationStream:
                 for kind, piece in self._route(out, final=True):
                     yield kind, piece
         except asyncio.CancelledError:
+            # Task cancelled by uvicorn: a disconnected non-streaming client, or
+            # a queued request whose client left before admission.  The grant (if
+            # any) is released in ``finally`` on this same tick.
             cancelled = True
-            cancel.set()
-            try:
-                engine.cancel()
-            except Exception:
-                pass
+            abort_engine()
+            raise
+        except GeneratorExit:
+            # The SSE generator was closed by the client disconnect: abort the
+            # engine job and account the turn as cancelled, not an engine error.
+            cancelled = True
+            abort_engine()
             raise
         finally:
             if watcher is not None:
@@ -1496,16 +1670,40 @@ def _load() -> None:
 async def lifespan(app: FastAPI):
     _load()
     log.info("serving %s on %s", STATE.model_id, _eng().version)
-    yield
-    if STATE.engine is not None:
-        # close() cancels any in-flight prefill before joining the engine thread,
-        # so the process does not exit while the working set is still held.
-        t0 = time.perf_counter()
-        STATE.engine.close()
-        log.info("engine closed in %.1fs", time.perf_counter() - t0)
+    sweeper: Optional[asyncio.Task] = None
+    if SESSION_IDLE_TTL_S > 0 and getattr(_eng(), "has_sessions", False):
+        sweeper = asyncio.create_task(_session_sweep_loop(), name="soniva-idle-sweeper")
+        STATE.sweeper = sweeper
+        log.info(
+            "idle-TTL sweeper: ttl=%.0fs interval=%.0fs",
+            SESSION_IDLE_TTL_S,
+            SESSION_SWEEP_INTERVAL_S,
+        )
+    else:
+        log.info(
+            "idle-TTL sweeper disabled (idle_ttl_s=%s, sessions=%s)",
+            SESSION_IDLE_TTL_S,
+            getattr(_eng(), "has_sessions", False),
+        )
+    try:
+        yield
+    finally:
+        if sweeper is not None:
+            sweeper.cancel()
+            try:
+                await sweeper
+            except asyncio.CancelledError:
+                pass
+        STATE.sweeper = None
+        if STATE.engine is not None:
+            # close() cancels any in-flight prefill before joining the engine thread,
+            # so the process does not exit while the working set is still held.
+            t0 = time.perf_counter()
+            STATE.engine.close()
+            log.info("engine closed in %.1fs", time.perf_counter() - t0)
 
 
-app = FastAPI(title="soniva-infer", version="0.2.5", lifespan=lifespan)
+app = FastAPI(title="soniva-infer", version="0.2.6", lifespan=lifespan)
 
 
 @app.exception_handler(AdmissionRefused)
@@ -1600,6 +1798,12 @@ async def health() -> dict:
             "reserved_bytes": STATE.reserved_bytes,
             "host_budget_bytes": STATE.host_budget_bytes,
             "max_queue": STATE.max_queue,
+            "idle_ttl_s": (
+                int(SESSION_IDLE_TTL_S)
+                if float(SESSION_IDLE_TTL_S).is_integer()
+                else SESSION_IDLE_TTL_S
+            ),
+            "swept": STATE.swept,
             "users": sorted(STATE.sessions)[:32],
         },
         "draining": STATE.stopping,
@@ -1777,37 +1981,43 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
     first, agen = await _start_stream(gen)
 
     async def event_stream() -> AsyncIterator[str]:
-        yield _sse(
-            _chunk(rid, created, model, {"role": "assistant", "content": ""})
-        )
-        async for kind, delta in _replay(first, agen):
-            if kind == "reasoning":
-                yield _sse(_chunk(rid, created, model, {"reasoning_content": delta}))
-            elif kind == "tool_call":
-                yield _sse(_chunk(rid, created, model, {"tool_calls": [delta]}))
-            else:
-                yield _sse(_chunk(rid, created, model, {"content": delta}))
-        meta = gen.meta or {}
-        final = _chunk(
-            rid, created, model, {}, finish=meta.get("finish_reason", "stop")
-        )
-        if body.soniva and body.soniva.get("return_token_ids"):
-            final["choices"][0]["token_ids"] = meta.get("token_ids", [])
-        yield _sse(final)
-        if include_usage:
+        try:
             yield _sse(
-                {
-                    "id": rid,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [],
-                    "usage": _usage(
-                        meta.get("prompt_tokens", 0), meta.get("completion_tokens", 0)
-                    ),
-                }
+                _chunk(rid, created, model, {"role": "assistant", "content": ""})
             )
-        yield "data: [DONE]\n\n"
+            async for kind, delta in _replay(first, agen):
+                if kind == "reasoning":
+                    yield _sse(_chunk(rid, created, model, {"reasoning_content": delta}))
+                elif kind == "tool_call":
+                    yield _sse(_chunk(rid, created, model, {"tool_calls": [delta]}))
+                else:
+                    yield _sse(_chunk(rid, created, model, {"content": delta}))
+            meta = gen.meta or {}
+            final = _chunk(
+                rid, created, model, {}, finish=meta.get("finish_reason", "stop")
+            )
+            if body.soniva and body.soniva.get("return_token_ids"):
+                final["choices"][0]["token_ids"] = meta.get("token_ids", [])
+            yield _sse(final)
+            if include_usage:
+                yield _sse(
+                    {
+                        "id": rid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [],
+                        "usage": _usage(
+                            meta.get("prompt_tokens", 0), meta.get("completion_tokens", 0)
+                        ),
+                    }
+                )
+            yield "data: [DONE]\n\n"
+        finally:
+            # A client disconnect closes this generator at its yield (GeneratorExit):
+            # close the generation iterator deterministically so the admission grant
+            # is released and the engine job aborted now, not whenever GC finalizes it.
+            await agen.aclose()
 
     return StreamingResponse(
         event_stream(),
@@ -1890,55 +2100,58 @@ async def completions(body: CompletionRequest, request: Request):
     first, agen = await _start_stream(gen)
 
     async def event_stream() -> AsyncIterator[str]:
-        if echo_prefix:
-            yield _sse(
-                {
-                    "id": rid,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": model,
-                    "choices": [
-                        {"index": 0, "text": echo_prefix, "finish_reason": None}
-                    ],
-                }
-            )
-        async for _kind, delta in _replay(first, agen):
-            yield _sse(
-                {
-                    "id": rid,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": model,
-                    "choices": [{"index": 0, "text": delta, "finish_reason": None}],
-                }
-            )
-        meta = gen.meta or {}
-        final = {
-            "id": rid,
-            "object": "text_completion",
-            "created": created,
-            "model": model,
-            "choices": [
-                {"index": 0, "text": "", "finish_reason": meta.get("finish_reason", "stop")}
-            ],
-        }
-        if body.soniva and body.soniva.get("return_token_ids"):
-            final["choices"][0]["token_ids"] = meta.get("token_ids", [])
-        yield _sse(final)
-        if include_usage:
-            yield _sse(
-                {
-                    "id": rid,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": model,
-                    "choices": [],
-                    "usage": _usage(
-                        meta.get("prompt_tokens", 0), meta.get("completion_tokens", 0)
-                    ),
-                }
-            )
-        yield "data: [DONE]\n\n"
+        try:
+            if echo_prefix:
+                yield _sse(
+                    {
+                        "id": rid,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model,
+                        "choices": [
+                            {"index": 0, "text": echo_prefix, "finish_reason": None}
+                        ],
+                    }
+                )
+            async for _kind, delta in _replay(first, agen):
+                yield _sse(
+                    {
+                        "id": rid,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "text": delta, "finish_reason": None}],
+                    }
+                )
+            meta = gen.meta or {}
+            final = {
+                "id": rid,
+                "object": "text_completion",
+                "created": created,
+                "model": model,
+                "choices": [
+                    {"index": 0, "text": "", "finish_reason": meta.get("finish_reason", "stop")}
+                ],
+            }
+            if body.soniva and body.soniva.get("return_token_ids"):
+                final["choices"][0]["token_ids"] = meta.get("token_ids", [])
+            yield _sse(final)
+            if include_usage:
+                yield _sse(
+                    {
+                        "id": rid,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model,
+                        "choices": [],
+                        "usage": _usage(
+                            meta.get("prompt_tokens", 0), meta.get("completion_tokens", 0)
+                        ),
+                    }
+                )
+            yield "data: [DONE]\n\n"
+        finally:
+            await agen.aclose()
 
     return StreamingResponse(
         event_stream(),
