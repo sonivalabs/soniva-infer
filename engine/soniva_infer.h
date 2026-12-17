@@ -52,11 +52,21 @@ int soniva_init(const char *model_dir, int max_ctx);
 int soniva_prefill(const int32_t *ids, int n_tokens);
 
 /* Sample from the current position's logits, emit the token(s), then advance
- * the model by the emitted tokens. On greedy (temperature == 0) with the MTP
- * drafter loaded this runs one speculative round (K=3 drafts + an M=4 target
- * verify) and writes 1..4 accepted token ids; on sampled requests it emits one
- * token via the host sampler. Returns the count via n_out; out_tokens must hold
- * at least 4 int32. Returns 0 on success.
+ * the model by the emitted tokens. Greedy (temperature == 0) with the MTP
+ * drafter loaded runs one speculative round (K=3 drafts + an M=4 target verify)
+ * and writes 1..4 accepted token ids. Sampled requests (temperature > 0) run
+ * exact speculative rejection sampling against the same M=4 verify logits when
+ * the drafter is loaded: draft tokens are sampled from the drafter distribution
+ * q, accepted with probability min(1, p(x)/q(x)), and the first rejection draws
+ * from norm(max(0, p - q)) — the emitted token distribution is exactly the
+ * target distribution p for any draft distribution q (Leviathan et al. 2023).
+ * The request's temperature, top_p, top_k and repetition penalty apply to both
+ * p and q; one 1..4-token round is returned per call. Set the environment
+ * variable SONIVA_SPEC_SAMPLED=0 to force the plain M=1 host sampler (A/B
+ * control arm). Greedy and sampled decode both advance by the emitted tokens
+ * and roll back with soniva_step_rewind(keep) if the caller keeps fewer.
+ * Returns the count via n_out; out_tokens must hold at least 4 int32. Returns 0
+ * on success.
  *
  * Validates: cfg / out_tokens / n_out != NULL, cfg fields finite and in range
  * (temperature >= 0, 0 <= top_p <= 1, top_k >= 0, repetition_penalty > 0), and

@@ -382,6 +382,7 @@
     }
     HIP_CHECK(hipSetDevice(0));
     g_pos = 0; g_pending_tok = 0; g_hist.clear(); hist.clear();
+    g_spec_armed = false;
     // The graph-captured per-round scalars (d_tok_mtp/d_pos_mtp/d_kvlen_mtp and
     // d_vtok/d_vpos/d_vkv) are rewritten before every graph launch, so no reset is
     // needed here. The AllReduce epoch counters and peer flags grow monotonically by
@@ -842,6 +843,121 @@
     HIP_CHECK(hipSetDevice(0));
     g_mtp_rounds = 0; g_mtp_tokens = 0;
     g_mtp_acc[0] = g_mtp_acc[1] = g_mtp_acc[2] = g_mtp_acc[3] = 0;
+    g_spec_armed = false;
+  };
+
+  // v0.3: pinned host staging for the sampled speculative round.  The M=4 verify
+  // pass writes 4 x VOCAB_L target logits per rank (s->vlm_logits, ~993 KB/rank);
+  // the drafter chain writes VOCAB_L logits per step and rank.  Allocated once,
+  // lazily, on the first sampled speculative round.
+  auto spec_host_ensure = [&]() {
+    if (g_spec_vlogits_h) return;
+    const size_t vb = (size_t)4 * VOCAB * 4;
+    const size_t db = (size_t)3 * VOCAB * 4;
+    HIP_CHECK(hipSetDevice(0));
+    void *p1 = nullptr, *p2 = nullptr;
+    if (hipHostMalloc(&p1, vb, hipHostMallocDefault) != hipSuccess || !p1) {
+      fprintf(stderr, "spec: pinned target-logit alloc (%zu B) failed, using malloc\n", vb);
+      p1 = malloc(vb);
+    }
+    if (hipHostMalloc(&p2, db, hipHostMallocDefault) != hipSuccess || !p2) {
+      fprintf(stderr, "spec: pinned draft-logit alloc (%zu B) failed, using malloc\n", db);
+      p2 = malloc(db);
+    }
+    g_spec_vlogits_h = (float *)p1;
+    g_spec_dlogits_h = (float *)p2;
+    fprintf(stderr, "spec: host logit staging %.2f MB pinned (4 target rows + 3 draft steps)\n",
+            (double)(vb + db) / 1e6);
+  };
+
+  // v0.3: single-step drafter-chain graphs for the sampled speculative round.
+  // The K=3 chain cannot be one graph because each draft token is sampled on the
+  // host between steps; capture one graph per slot (0: target premix input,
+  // 1..2: drafter continuation) so the eager enqueue cost stays off the round.
+  hipGraphExec_t g_spec_gstep[TP][3] = {{nullptr, nullptr, nullptr},
+                                        {nullptr, nullptr, nullptr},
+                                        {nullptr, nullptr, nullptr},
+                                        {nullptr, nullptr, nullptr}};
+  bool spec_gstep_cap[3] = {false, false, false};
+  auto spec_cap_step = [&](int k) {
+    for (int dd = 0; dd < TP; ++dd) { HIP_CHECK(hipSetDevice(dd)); HIP_CHECK(hipStreamSynchronize(g_ar[dd].stream)); }
+    for (int dd = 0; dd < TP; ++dd) {
+      HIP_CHECK(hipSetDevice(dd));
+      HIP_CHECK(hipStreamBeginCapture(g_ar[dd].stream, hipStreamCaptureModeThreadLocal));
+      enqueue_mtp(dd, k, k ? 1 : 0);
+      hipGraph_t gr = nullptr;
+      HIP_CHECK(hipStreamEndCapture(g_ar[dd].stream, &gr));
+      HIP_CHECK(hipGraphInstantiate(&g_spec_gstep[dd][k], gr, nullptr, nullptr, 0));
+      HIP_CHECK(hipGraphDestroy(gr));
+      HIP_CHECK(hipGraphUpload(g_spec_gstep[dd][k], g_ar[dd].stream));
+    }
+    for (int dd = 0; dd < TP; ++dd) { HIP_CHECK(hipSetDevice(dd)); HIP_CHECK(hipStreamSynchronize(g_ar[dd].stream)); }
+    HIP_CHECK(hipSetDevice(0));
+    spec_gstep_cap[k] = true;
+    printf("graph: sampled draft step %d captured\n", k);
+  };
+
+  // v0.3: persistent 4-thread launcher for the sampled draft-step graphs.
+  // A fresh 4-thread batch per step costs ~140 us (measured 0.143 ms/batch);
+  // the pool dispatches each step with a condition variable instead.
+  struct SpecLauncher {
+    std::mutex mu;
+    std::condition_variable cv;
+    int seq = 0, done = 0;
+    bool stop = false, started = false;
+    hipGraphExec_t ge[TP] = {nullptr, nullptr, nullptr, nullptr};
+    std::thread th[TP];
+  };
+  static SpecLauncher g_spec_launch;
+  auto spec_launch_start = [&]() {
+    if (g_spec_launch.started) return;
+    g_spec_launch.stop = false;
+    g_spec_launch.seq = 0;
+    g_spec_launch.done = 0;
+    for (int dd = 0; dd < TP; ++dd) {
+      g_spec_launch.th[dd] = std::thread([dd]() {
+        HIP_CHECK(hipSetDevice(dd));
+        int seen = 0;
+        for (;;) {
+          hipGraphExec_t ge = nullptr;
+          {
+            std::unique_lock<std::mutex> lk(g_spec_launch.mu);
+            g_spec_launch.cv.wait(lk, [&]() { return g_spec_launch.seq != seen || g_spec_launch.stop; });
+            if (g_spec_launch.stop) return;
+            seen = g_spec_launch.seq;
+            ge = g_spec_launch.ge[dd];
+          }
+          HIP_CHECK(hipGraphLaunch(ge, g_ar[dd].stream));
+          std::lock_guard<std::mutex> lk(g_spec_launch.mu);
+          if (++g_spec_launch.done == TP) g_spec_launch.cv.notify_all();
+        }
+      });
+    }
+    g_spec_launch.started = true;
+  };
+  auto spec_launch = [&](hipGraphExec_t *ge) {
+    spec_launch_start();
+    {
+      std::lock_guard<std::mutex> lk(g_spec_launch.mu);
+      for (int dd = 0; dd < TP; ++dd) g_spec_launch.ge[dd] = ge[dd];
+      g_spec_launch.done = 0;
+      ++g_spec_launch.seq;
+    }
+    g_spec_launch.cv.notify_all();
+    {
+      std::unique_lock<std::mutex> lk(g_spec_launch.mu);
+      g_spec_launch.cv.wait(lk, []() { return g_spec_launch.done == TP; });
+    }
+  };
+  auto spec_launch_stop = [&]() {
+    if (!g_spec_launch.started) return;
+    {
+      std::lock_guard<std::mutex> lk(g_spec_launch.mu);
+      g_spec_launch.stop = true;
+    }
+    g_spec_launch.cv.notify_all();
+    for (int dd = 0; dd < TP; ++dd) if (g_spec_launch.th[dd].joinable()) g_spec_launch.th[dd].join();
+    g_spec_launch.started = false;
   };
 
   // ---------------------------------------------------------------- request loop
@@ -867,11 +983,12 @@
   // a fallback. SONIVA_MTP=0 keeps the drafter loaded but routes greedy to the plain
   // decode path (useful as an A/B control arm).
   g_mtp_greedy = !(getenv("SONIVA_MTP") && !strcmp(getenv("SONIVA_MTP"), "0"));
+  g_spec_sampled = !(getenv("SONIVA_SPEC_SAMPLED") && !strcmp(getenv("SONIVA_SPEC_SAMPLED"), "0")) && g_mtp_greedy;
   if (g_mtp_on && g_mtp_greedy) {
     if (GV && !vcap) cap_verify();
     if (GC && !ccap) cap_chain(mtp_chain);
-    fprintf(stderr, "MTP: drafter on, greedy speculation on (GV=%d GC=%d chain=%d)\n",
-            (int)GV, (int)GC, mtp_chain);
+    fprintf(stderr, "MTP: drafter on, greedy speculation on (GV=%d GC=%d chain=%d) sampled_spec=%d\n",
+            (int)GV, (int)GC, mtp_chain, (int)g_spec_sampled);
   } else {
     fprintf(stderr, "MTP: speculation off (g_mtp_on=%d SONIVA_MTP=%s)\n",
             (int)g_mtp_on, getenv("SONIVA_MTP") ? getenv("SONIVA_MTP") : "1");
@@ -1066,20 +1183,211 @@
         // decode from, so refuse instead of emitting token 0 from stale state.
         g_rc = SONIVA_E_NO_PREFILL;
       } else if (rcfg.temperature > 0.f) {
-        // Sampled: plain single-token decode with the host sampler. MTP is greedy
-        // only because the M=4 verify pass yields just the per-row argmax, not the
-        // four full logit vectors exact speculative rejection sampling needs.
-        if (g_pos + 2 > g_ctx_v) {
-          g_rc = SONIVA_E_CTX_OVERFLOW;
+        // Sampled decode.  Default (v0.3): exact speculative rejection sampling over
+        // the M=4 verify pass — the verify already writes 4 x VOCAB_L target logits
+        // per rank, and the drafter's per-step logits give the draft distribution q.
+        // SONIVA_SPEC_SAMPLED=0, MTP off or the ctx edge keep the plain M=1 host
+        // sampler (the A/B control arm).
+        // The sampled spec round builds up to 7 distributions per round (3 draft +
+        // 3 target + bonus).  Skip it when the transform itself is expensive —
+        // top_k == 0 with 0 < top_p < 1 needs a full-vocab sort per distribution,
+        // which would make the round slower than the plain M=1 path.
+        const bool cheap_transform = (rcfg.top_k > 0)
+                                         ? (rcfg.top_k <= 1024)
+                                         : !(rcfg.top_p > 0.f && rcfg.top_p < 1.f);
+        const bool spec_on = g_mtp_on && g_spec_sampled && (mtp_chain > 0) && cheap_transform;
+        if (!spec_on || g_pos + 5 > g_ctx_v) {
+          if (g_pos + 2 > g_ctx_v) {
+            g_rc = SONIVA_E_CTX_OVERFLOW;
+          } else {
+            const int tok = soniva_sample_from_logits(rcfg, g_hist);
+            g_out_toks[0] = tok;
+            g_out_n = 1;
+            hist.push_back(tok);
+            g_pending_tok = g_step(g_pos + 1, tok);
+            g_pos += 1;
+            g_hist.push_back(tok);
+            g_last_mtp_base = -1;
+            g_spec_armed = false;
+          }
         } else {
-          const int tok = soniva_sample_from_logits(rcfg, g_hist);
-          g_out_toks[0] = tok;
-          g_out_n = 1;
-          hist.push_back(tok);
-          g_pending_tok = g_step(g_pos + 1, tok);
-          g_pos += 1;
-          g_hist.push_back(tok);
-          g_last_mtp_base = -1;
+          spec_host_ensure();
+          const int pos = g_pos;
+          const int K = std::min(mtp_chain, 3);
+          const bool spec_prof = getenv("SONIVA_SPEC_PROF") != nullptr;
+          double pprof_chain = 0.0, pprof_qb = 0.0, pprof_ver = 0.0, pprof_tstage = 0.0,
+                 pprof_pb = 0.0, pprof_commit = 0.0;
+          const double pprof_t0 = spec_prof ? now_ms() : 0.0;
+          double pprof_ta = pprof_t0;
+          if (rcfg.seed) snv_rng_reseed(rcfg.seed);
+          static std::vector<int> win;
+          static std::vector<int> idx_q[3], idx_p;
+          static std::vector<double> prb_q[3], prb_p;
+          static std::vector<float> lg0((size_t)VOCAB);
+
+          // 1. Pending token.  Entering the sampled spec path (fresh prefill, or after
+          //    an M=1 step) the next token is sampled from the target logits at the
+          //    current position, exactly as the plain sampler does.  After a sampled
+          //    speculative round the pending token is already decided.
+          if (!g_spec_armed) {
+            for (int dd = 0; dd < TP; ++dd) {
+              HIP_CHECK(hipSetDevice(dd));
+              HIP_CHECK(hipMemcpy(lg0.data() + (size_t)dd * VOCAB_L, scr[dd].lm_logits,
+                                  (size_t)VOCAB_L * 4, hipMemcpyDeviceToHost));
+            }
+            HIP_CHECK(hipSetDevice(0));
+            snv_hist_window(g_hist, (int)g_hist.size(), nullptr, 0, win);
+            snv_build_dist(rcfg, win, lg0.data(), idx_p, prb_p);
+            g_pending_tok = snv_dist_draw(idx_p, prb_p, snv_uniform());
+            g_spec_armed = true;
+          }
+          const int pending = g_pending_tok;
+          int vt[4] = {pending, 0, 0, 0};
+          int ex[4] = {pending, 0, 0, 0};   // committed-history extension for penalty windows
+
+          // 2. Drafter chain, one step at a time: each draft token is sampled on the
+          //    host from q_k (drafter logits under the same transform as the target),
+          //    and the drafter's logits are kept for the acceptance/residual test.
+          {
+            int hp[3] = {pos, pos + 1, pos + 2};
+            int hk[3] = {pos + 1, pos + 2, pos + 3};
+            for (int dd = 0; dd < TP; ++dd) {
+              HIP_CHECK(hipSetDevice(dd));
+              HIP_CHECK(hipMemcpyAsync(d_pos_mtp[dd], hp, 12, hipMemcpyHostToDevice, g_ar[dd].stream));
+              HIP_CHECK(hipMemcpyAsync(d_kvlen_mtp[dd], hk, 12, hipMemcpyHostToDevice, g_ar[dd].stream));
+            }
+            int chain_tok = pending;
+            for (int k = 0; k < K; ++k) {
+              for (int dd = 0; dd < TP; ++dd) {
+                HIP_CHECK(hipSetDevice(dd));
+                HIP_CHECK(hipMemcpyAsync(d_tok_mtp[dd], &chain_tok, 4, hipMemcpyHostToDevice, g_ar[dd].stream));
+              }
+              {
+                if (!spec_gstep_cap[k]) spec_cap_step(k);
+                hipGraphExec_t ge[TP];
+                for (int dd = 0; dd < TP; ++dd) ge[dd] = g_spec_gstep[dd][k];
+                spec_launch(ge);
+              }
+              for (int dd = 0; dd < TP; ++dd) {
+                HIP_CHECK(hipSetDevice(dd));
+                HIP_CHECK(hipMemcpyAsync(g_spec_dlogits_h + (size_t)(k * TP + dd) * VOCAB_L,
+                                         scr[dd].lm_logits, (size_t)VOCAB_L * 4,
+                                         hipMemcpyDeviceToHost, g_ar[dd].stream));
+              }
+              for (int dd = 0; dd < TP; ++dd) { HIP_CHECK(hipSetDevice(dd)); HIP_CHECK(hipStreamSynchronize(g_ar[dd].stream)); }
+              HIP_CHECK(hipSetDevice(0));
+              if (spec_prof) { const double tn = now_ms(); pprof_chain += tn - pprof_ta; pprof_ta = tn; }
+              // q_k history window: committed history + pending + drafts sampled so far
+              snv_hist_window(g_hist, (int)g_hist.size(), ex, 1 + k, win);
+              snv_build_dist(rcfg, win, g_spec_dlogits_h + (size_t)k * VOCAB, idx_q[k], prb_q[k]);
+              vt[1 + k] = snv_dist_draw(idx_q[k], prb_q[k], snv_uniform());
+              ex[1 + k] = vt[1 + k];
+              chain_tok = vt[1 + k];
+              if (spec_prof) { const double tn = now_ms(); pprof_qb += tn - pprof_ta; pprof_ta = tn; }
+            }
+          }
+
+          // 3. M=4 target verify over the pending token + K drafts; the 4 x vocab
+          //    target logits are staged to the pinned host buffer.
+          if ((int)hist.size() < pos + 5) hist.resize((size_t)pos + 5);
+          for (int r = 0; r < 4; ++r) hist[pos + 1 + r] = vt[r];
+          verify_pass(vt, pos);
+          if (spec_prof) { const double tn = now_ms(); pprof_ver += tn - pprof_ta; pprof_ta = tn; }
+          for (int dd = 0; dd < TP; ++dd) {
+            HIP_CHECK(hipSetDevice(dd));
+            for (int r = 0; r < 4; ++r)
+              HIP_CHECK(hipMemcpyAsync(g_spec_vlogits_h + (size_t)(r * TP + dd) * VOCAB_L,
+                                       scr[dd].vlm_logits + (size_t)r * VOCAB_L,
+                                       (size_t)VOCAB_L * 4, hipMemcpyDeviceToHost, g_ar[dd].stream));
+          }
+          for (int dd = 0; dd < TP; ++dd) { HIP_CHECK(hipSetDevice(dd)); HIP_CHECK(hipStreamSynchronize(g_ar[dd].stream)); }
+          HIP_CHECK(hipSetDevice(0));
+          if (spec_prof) { const double tn = now_ms(); pprof_tstage += tn - pprof_ta; pprof_ta = tn; }
+
+          // 4. Exact rejection sampling, one draft position at a time:
+          //    p_r = target distribution at row r (history = pos+2+r tokens),
+          //    q_r = the distribution d_r was drawn from.
+          //    Accept d_r w.p. min(1, p_r(d_r)/q_r(d_r)); on the first rejection draw
+          //    the residual token from norm(max(0, p_r - q_r)) and stop.
+          static std::vector<float> qmap((size_t)VOCAB, 0.f);
+          int accepted = 0;
+          int pending_new = -1;
+          bool rejected = false;
+          for (int r = 0; r < K; ++r) {
+            snv_hist_window(g_hist, (int)g_hist.size(), ex, 1 + r, win);
+            snv_build_dist(rcfg, win, g_spec_vlogits_h + (size_t)r * VOCAB, idx_p, prb_p);
+            const double pv = snv_dist_prob(idx_p, prb_p, vt[1 + r]);
+            const double qv = snv_dist_prob(idx_q[r], prb_q[r], vt[1 + r]);
+            double a = 0.0;
+            if (qv > 0.0) a = std::min(1.0, pv / qv);
+            else if (pv > 0.0) a = 1.0;   // unreachable: d_r was drawn from q_r
+            if (snv_uniform() < a) { accepted = r + 1; continue; }
+            for (size_t i = 0; i < idx_q[r].size(); ++i) qmap[idx_q[r][i]] = (float)prb_q[r][i];
+            std::vector<std::pair<int, double>> res;
+            double z = 0.0;
+            for (size_t i = 0; i < idx_p.size(); ++i) {
+              const double d = prb_p[i] - (double)qmap[idx_p[i]];
+              if (d > 0.0) { res.push_back(std::make_pair(idx_p[i], d)); z += d; }
+            }
+            for (size_t i = 0; i < idx_q[r].size(); ++i) qmap[idx_q[r][i]] = 0.f;
+            if (res.empty() || z <= 0.0) {
+              // Degenerate fallback (p == q): resample the target distribution.
+              pending_new = snv_dist_draw(idx_p, prb_p, snv_uniform());
+            } else {
+              const double u = snv_uniform() * z;
+              double acc2 = 0.0;
+              pending_new = res.back().first;
+              for (size_t i = 0; i < res.size(); ++i) {
+                acc2 += res[i].second;
+                if (u < acc2) { pending_new = res[i].first; break; }
+              }
+            }
+            rejected = true;
+            break;
+          }
+          if (!rejected) {
+            // All K drafts accepted: bonus token from row K's target distribution.
+            snv_hist_window(g_hist, (int)g_hist.size(), ex, 1 + K, win);
+            snv_build_dist(rcfg, win, g_spec_vlogits_h + (size_t)K * VOCAB, idx_p, prb_p);
+            pending_new = snv_dist_draw(idx_p, prb_p, snv_uniform());
+          }
+          if (spec_prof) { const double tn = now_ms(); pprof_pb += tn - pprof_ta; pprof_ta = tn; }
+
+          // 5. Commit the accepted prefix (+ the pending token) and roll the state back
+          //    to that length.  KV / GDN / conv rings are position-indexed, so the rows
+          //    written past `accepted` are overwritten by the next round.
+          const int n_out = accepted + 1;
+          hist.resize((size_t)pos + 2 + accepted);
+          for (int r = 0; r < n_out; ++r) {
+            g_out_toks[r] = vt[r];
+            hist[pos + 1 + r] = vt[r];
+            g_hist.push_back(vt[r]);
+          }
+          for (int dd = 0; dd < TP; ++dd) {
+            HIP_CHECK(hipSetDevice(dd));
+            HIP_CHECK(hipMemcpyAsync(scr[dd].hidden, scr[dd].vhidden + (size_t)accepted * HCH,
+                                     HCH * 2, hipMemcpyDeviceToDevice, g_ar[dd].stream));
+          }
+          HIP_CHECK(hipSetDevice(0));
+          // No host read follows the premix copy: every later consumer enqueues on
+          // the same stream (next round's draft-step/verify graph) or synchronises
+          // the streams itself (reset / session offload / bind), so the stream order
+          // alone carries the dependency.
+          g_out_n = n_out;
+          g_pos = pos + 1 + accepted;
+          g_pending_tok = pending_new;
+          g_last_mtp_base = pos;
+          for (int r = 0; r < 3; ++r) g_last_mtp_vid[r] = vt[r + 1];
+          g_spec_armed = true;
+          ++g_mtp_rounds; g_mtp_tokens += n_out; g_mtp_acc[std::min(accepted, 3)]++;
+          if (spec_prof) {
+            const double tn = now_ms();
+            pprof_commit = tn - pprof_ta;
+            fprintf(stderr,
+                    "SPECPROF chain=%.2f qb=%.2f verify=%.2f tstage=%.2f pb=%.2f commit=%.2f total=%.2f acc=%d\n",
+                    pprof_chain, pprof_qb, pprof_ver, pprof_tstage, pprof_pb, pprof_commit,
+                    tn - pprof_t0, accepted);
+          }
         }
       } else if (g_mtp_on && g_mtp_greedy && g_pos + 5 <= g_ctx_v) {
         // Greedy MTP speculative round: K drafter tokens -> M=4 target verify ->
@@ -1118,6 +1426,7 @@
         g_pending_tok = vid[a];
         g_last_mtp_base = pos;
         for (int r = 0; r < 4; ++r) g_last_mtp_vid[r] = (r < (int)vid.size()) ? vid[r] : 0;
+        g_spec_armed = false;
         ++g_mtp_rounds; g_mtp_tokens += (a + 1); g_mtp_acc[a]++;
       } else {
         // Greedy plain decode: MTP off, or the M=4 verify pass would write past
@@ -1214,8 +1523,19 @@
         g_hist.resize((size_t)g_pos + 1);
         g_pending_tok = g_last_mtp_vid[keep - 1];
         g_mtp_tokens -= (g_out_n - keep);
+        // The next round's drafter context is the premix of the last kept row
+        // (row keep-1) at the rewound position.  Without this the drafter reads
+        // the premix of a later accepted row after a truncated round.
+        for (int dd = 0; dd < TP; ++dd) {
+          HIP_CHECK(hipSetDevice(dd));
+          HIP_CHECK(hipMemcpyAsync(scr[dd].hidden, scr[dd].vhidden + (size_t)(keep - 1) * HCH,
+                                   HCH * 2, hipMemcpyDeviceToDevice, g_ar[dd].stream));
+          HIP_CHECK(hipStreamSynchronize(g_ar[dd].stream));
+        }
+        HIP_CHECK(hipSetDevice(0));
       }
     } else if (req == SONIVA_REQ_SHUTDOWN) {
+      spec_launch_stop();
       break;
     }
     {

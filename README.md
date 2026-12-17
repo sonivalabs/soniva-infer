@@ -1,15 +1,60 @@
-# soniva-infer v0.2.6
+# soniva-infer v0.3.0
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
-It serves `/v1/chat/completions` and `/v1/completions` over SSE, and greedy decode
-runs the engine's **MTP speculative loop** (K=3 drafter + M=4 target verify) captured
-as **HIP graphs**, reaching **214 tok/s** on 128-token code generations.
+It serves `/v1/chat/completions` and `/v1/completions` over SSE, and both greedy and
+sampled decode run the engine's **MTP speculative loop** (K=3 drafter + M=4 target
+verify) captured as **HIP graphs**, reaching **~214 tok/s** greedy and **195 tok/s**
+exact sampled on 128-token code generations (129 tok/s sampled on prose chat).
 
 v0.2.2 fixes the greedy token-id defect found in 0.2.1: every cross-rank argmax site
 now adds the vocab-shard offset `rank × VOCAB_L`, so greedy decode emits correct global
 token ids and reaches EOS. Everything here is measured on a real 4× R9700 node; numbers
 carry the experiment ledger they came from, and anything not yet verified is labelled.
+
+### What changed in 0.3.0
+
+- **Guarded kernel build and verification pipeline (OPT-HOST-05, DEAD-05, DEAD-02).**
+  `engine/build_guarded.py` builds `libsoniva_infer.so` in a staging directory and adds
+  a **+4096 B executable guard** to the gfx1201 code object (`engine/code_bo.py`): the
+  I$ prefetcher fetches past `s_endpgm`, so the guard fills the page gap after `.text`
+  with `s_code_end` (`0xBF9F0000`) and grows the RX segment without moving any vaddr.
+  The build asserts the embedded `.hip_fatbin` round-trips to the padded `.bin` and
+  compares device `.text` and exported symbols against a baseline `.so`.
+  `engine/verify_bins.py` is the static disassembly gate: **0 unknown/invalid
+  instructions**, every `s_barrier_signal` paired 1:1 with a barrier wait preceded by a
+  full wait, no partial load-counter wait carrying an ordering contract, and
+  system-scope release/acquire ops present in the cross-rank kernels (67 642
+  instructions, 107/107 barrier pairs, 0 boundary violations on this build).
+  `engine/snv_dryrun.hip` is a scratch-VRAM dry run: it loads the guarded `.bin`,
+  resolves all 32 `snv::` kernels, launches them on a zero-filled arena under a strict
+  host fence timeout (default 1000 ms; `--selftest-timeout` proves the fence fires and
+  exits non-zero on fault or timeout). Guarded build: library md5 `1305c71e…` (sha256
+  `76d9defc…`, 1 134 360 B), device `.text` `5a0f2514…` identical to the unguarded
+  baseline, 344 dynsyms / 29 `soniva_*`. No performance claim — the device machine code
+  is unchanged (A/B round ratios 0.999–1.003, CIs include 1).
+- **Exact speculative rejection sampling for `temperature > 0` (OPT-SPEC-01).**
+  Sampled requests now run the same M=4 target verify pass the greedy path uses, with
+  the drafter's logits giving the draft distribution `q` and the verify logits the
+  target `p` under the identical transform (temperature / top-p / top-k / repetition
+  penalty). A draft is accepted with probability `min(1, p(x)/q(x))`; the first
+  rejection draws from `norm(max(0, p − q))`, and if all 3 drafts are accepted a bonus
+  token is drawn from the 4th verify row — exact for any `q`. Measured against the
+  deployed library (interleaved, 3 launches per arm, 15 rows/cell): **2.07× sampled
+  code decode** (94.2 → 194.9 tok/s; 2.05× vs the same library's `SONIVA_SPEC_SAMPLED=0`
+  plain M=1 control, 95% CI [2.03, 2.07]) and **1.37× sampled chat decode** (94.1 →
+  128.8 tok/s; 1.36× vs control, CI [1.33, 1.45]). Round p50 18.1 / 17.6 ms
+  (tokens/round 3.49 code, 2.26 chat); greedy round unchanged (ratios 1.001 / 0.999).
+  Distribution gate: 1 400 samples per arm across 5 sampling configs showed no token-2
+  distribution outside the 20 000-rep permutation null. `top_k == 0` with
+  `0 < top_p < 1` stays on the plain path (a full-vocab sort per distribution would be
+  slower), and `SONIVA_SPEC_SAMPLED=0` restores plain M=1 sampling.
+  `soniva_step_rewind` also restores the premix of row `keep-1` after a truncated round
+  (stale drafter context — greedy included). No device kernel changed.
+- **Tests: `tests/test_spec_sampled.py`** adds 4 serving-layer tests (multi-token
+  sampled rounds split/reported, `max_tokens` overshoot rewind, EOS mid-round rewind,
+  seed only on the first round) and 2 C-ABI guard tests → **191/191**.
+- Version strings, `pyproject.toml` and the FastAPI app report `0.3.0`.
 
 ### What changed in 0.2.6
 
@@ -333,7 +378,7 @@ Two things to know:
 
 ```bash
 # build the image (compiles libsoniva_infer.so for gfx1201; no GPU needed to build)
-docker build -t soniva-infer:0.2.6 .
+docker build -t soniva-infer:0.3.0 .
 
 # run — mount the checkpoint at /models and pass through the GPUs.
 # Device passthrough only: never use --privileged (it grants the container the
@@ -344,7 +389,7 @@ docker run --rm -it \
   -e SONIVA_API_KEY="${SONIVA_API_KEY:-}" \
   -p 127.0.0.1:8000:8000 \
   -v /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4:/models \
-  soniva-infer:0.2.6
+  soniva-infer:0.3.0
 ```
 
 The container binds `0.0.0.0` internally (so `-p` can reach it); the publish
@@ -374,6 +419,23 @@ venv/bin/soniva-infer serve \
     --host 127.0.0.1 --port 8000 --max-ctx 262144 \
     --max-queue 32 --max-sessions 16 --max-concurrent 4 --kv-pool-gb 5.0
 ```
+
+**Guarded build (recommended).** `engine/build_guarded.py` wraps the same
+build with a `+4096 B` executable guard on the gfx1201 code object (the I$ prefetcher
+fetches past `s_endpgm`; the guard fills the page gap after `.text`), emits the code
+object as a `.bin`, and can run the static disassembly gate (`engine/verify_bins.py`:
+0 unknown/invalid instructions, wait-count and barrier lint) and the scratch-VRAM dry run
+(`engine/snv_dryrun.hip`, strict host fence timeout) before the library ever reaches the
+service:
+
+```bash
+cd engine
+python3 build_guarded.py --out-dir ../build --regen --verify --dryrun \
+        --baseline-so ../libsoniva_infer.so     # -> build/libsoniva_infer.so + build/bins/*.bin
+```
+
+Nothing is installed by that command; the staged `.so` can be swapped in only after the
+gates pass.
 
 `--host` defaults to `127.0.0.1`; pass `--host 0.0.0.0` only when you have set
 `SONIVA_API_KEY` and a firewall/proxy in front. `--debug` enables `/debug/last`
@@ -470,7 +532,7 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   runtime venv: pip/setuptools are upgraded at build time and `tokenizers` is
   installed without its unused `huggingface-hub` dependency (whose `filelock`
   pin has advisories with no Python-3.10 fix). Re-run it with
-  `docker run --rm --entrypoint bash soniva-infer:0.2.6 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
+  `docker run --rm --entrypoint bash soniva-infer:0.3.0 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
 - **Residual risk.** The image runs as root inside the container (ROCm device
   access), and there is no per-request rate limit or request-size cap. Treat it
   as a single-tenant server behind a proxy.
@@ -496,8 +558,9 @@ card), init 114.7 s. At the native 262144 the working set is **23.63 GiB/card**
 idle and 25.69 GiB/card at peak during a full-window prefill.
 Greedy identity is **exact vs plain decode on the official chat prompt (5/5 runs)**.
 
-The 32/64-token runs are lower because the drafter's KV cache is cold at generation
-start; 128-token generations amortize the warm-up (see Limitations).
+The 32/64-token runs are lower because tokens/round is content-dependent (2.0–2.3 on
+chat, 2.2–2.8 on code): 128-token generations amortize the fixed round cost over more
+accepted tokens (see Limitations).
 
 ## How it works
 
@@ -507,8 +570,15 @@ start; 128-token generations amortize the warm-up (see Limitations).
 - **Greedy (`temperature == 0`)**: `soniva_step` runs one speculative round —
   `mtp_chain3` (K=3 drafter, `GC` HIP graph) → `verify_pass` (M=4 target, `GV` HIP
   graph) → accept the longest matching draft prefix → return 1..4 token ids.
-- **Sampled (`temperature > 0`)**: plain single-token decode with a host sampler
-  (temperature / top-p / top-k / repetition penalty / seed).
+- **Sampled (`temperature > 0`)**: exact speculative rejection sampling on the same
+  M=4 verify pass — the drafter's per-step logits give the draft distribution `q`,
+  the verify's 4 × vocab logits give the target `p` (same transform for both:
+  temperature / top-p / top-k / repetition penalty), a draft is accepted with
+  probability `min(1, p(x)/q(x))` and the first rejection draws from
+  `norm(max(0, p − q))`, so the emitted tokens follow the target distribution
+  exactly; 1..4 tokens per round. `SONIVA_SPEC_SAMPLED=0` forces the plain
+  single-token host sampler (A/B control arm). `top_k == 0` with `0 < top_p < 1`
+  stays on the plain path (a full-vocab sort per distribution would be slower).
 - **Reset** clears KV, GDN state, conv/PLE rings, the MTP drafter cache and history
   between requests.
 
@@ -582,10 +652,17 @@ content with `finish_reason: "length"` — the call is not reported.
 - **Greedy exactness at marginal near-ties.** The M=4 verify kernels differ from the
   M=1 decode only by the MoE `k_down_idx` atomic order; on prompts with a near-tie the
   speculative output can flip vs the plain decode. Realistic prompts are exact.
-- **32/64-token throughput < 150 tok/s** because the drafter KV is cold at generation
-  start (the chunked prefill does not warm it). 128-token generations reach 191–214.
-- **Sampled requests do not speculate** (the verify pass yields argmax only, so no
-  exact rejection sampling).
+- **Short-generation throughput is content-dependent.** Accept length on the chat
+  prompt is ~2.1–2.3 tokens/round, so 32/64-token generations land at 130–141 tok/s
+  (chat) and 141–179 tok/s (code), while 128-token code generations reach 191–214.
+  The chunked prefill does not warm the drafter KV; warming it measured worse
+  first-round acceptance on chat and is not enabled.
+- **Sampled speculation is drafter-acceptance-bound.** With the sampled rejection
+  round (`temp 0.6 / top_p 0.95 / top_k 20`), tokens/round is the drafter's
+  acceptance — 2.26 on the chat prompt, 3.49 on code — so the speedup vs the plain
+  `M=1` sampler is 1.37× on prose chat and 2.07× on code (round cost 17.6–18.1 ms vs
+  greedy 16.4 ms). `top_k == 0` with `0 < top_p < 1` stays on plain;
+  `SONIVA_SPEC_SAMPLED=0` forces plain M=1.
 - **Greedy is correct but not bit-reproducible run-to-run.** The v0.2.2 argmax fix
   (see *What changed in 0.2.2*) makes greedy emit true global token ids and reach EOS;
   measured 0/6 loops and 6/6 clean stops on three decode paths, against 6/6 loops on
@@ -599,8 +676,8 @@ content with `finish_reason: "length"` — the call is not reported.
 - **Accept length is content-dependent.** Post-fix B=1: 3.54 tok/round on a code
   prompt (214 tok/s), 2.19 on bandwidth prose, 2.06–2.13 on the chat prompt. The
   pre-fix 2.9–3.05 on chat was inflated by the degenerate repetition loop, not a
-  property of the drafter. The drafter KV is still cold at generation start because
-  the chunked prefill does not warm it (open follow-up).
+  property of the drafter. The chunked prefill does not warm the drafter KV; a
+  warm-drafter variant measured lower first-round acceptance on chat and is held off.
 - **Engine failures were masked as a clean stop until v0.2.1.** See *What changed in
   0.2.1*: an ABI exception now answers HTTP 500 with a sanitised body instead of
   HTTP 200 / `finish_reason: "stop"` / 0 tokens.
@@ -649,6 +726,27 @@ v0.1 failure mode. Measured: 8 in-flight requests cancelled, process exit in
 **7.0 s**, VRAM back to 59 MB/card 3 s later.
 
 ## Verification status
+
+**v0.3.0 (2026-12-17):** guarded library **`1305c71e…`** (sha256 `76d9defc…`,
+1 134 360 B; device `.text` `5a0f2514…` identical to the unguarded baseline, so no
+device kernel changed; 344 dynsyms / 29 `soniva_*`), generated source `4458eab8…`,
+locked engine source `14538a1d…` untouched. Gates on the reference node: guarded build
+round-trip == padded `.bin`; disassembly **67 642 instructions, 0 unknown/invalid,
+107/107 barrier pairs, 0 boundary violations**; scratch-VRAM dry run **32/32 kernels,
+0 fails**, fence-timeout selftest fires; **191/191 tests** (185 + 4 serving-layer + 2
+C-ABI guards in `tests/test_spec_sampled.py`); distribution gate 1 400 samples/arm
+across 5 configs, every token-2 TV inside the 20 000-rep permutation null; interleaved
+A/B vs the deployed library and the `SONIVA_SPEC_SAMPLED=0` control (3 launches per
+arm, 15 rows/cell): **2.07× sampled code decode** (2.05× vs control, 95% CI [2.03,
+2.07]) and **1.37× sampled chat decode** (1.36× vs control, CI [1.33, 1.45]), greedy
+round unchanged (1.001 / 0.999). `systemctl restart soniva-infer` → engine ready in
+**114.6 s**, `/health` 200, `NRestarts=0`, OpenAPI `info.version` **`0.3.0`**, journal
+`sampled_spec=1`, `errored=0`; `libsoniva_infer.so` md5 unchanged **`1305c71e…`**
+before and after the deploy, rollbacks `.rollback-11924f70` and `.rollback-b7dd4b7b`
+intact. Live smoke over the endpoint: greedy `4` (2 ids), temp 0.6 chat 55 ids /
+17 rounds / 3.35 tok/round / round p50 17.94 ms, SSE 23 frames, temp 0.6 tool call
+`finish: tool_calls` (`terminal {"command": "git status --short"}`), multi-turn turn 2
+`cache_hit_tokens: 40`, temp 0.2 chat.
 
 **v0.2.6 (2026-12-17):** Python only — `libsoniva_infer.so` unchanged (`11924f70…`,
 mtime and md5 identical before and after the deploy) and the locked engine source
@@ -795,7 +893,8 @@ error 5.8 % (E4M3 bound 6.25 %), dequantised working set matches the pool to bf1
 rounding.
 
 **Not verified / open:** native FP8 decode (v0.3 spike); two concurrent deep prefills
-are serialised per scheduler pass; sampled requests still do not speculate. Parity is
+are serialised per scheduler pass. (Sampled requests run the speculative rejection
+round added in v0.3.0.) Parity is
 reported as "inside the cold/cold noise band" because two identical cold prefills of
 the same prompt disagree on the first token (760 / 27775) — reproduced on the v0.2a
 library, so it is engine nondeterminism, not a v0.2b change.
@@ -804,7 +903,8 @@ library, so it is engine nondeterminism, not a v0.2b change.
 
 ```
 soniva_infer/     Python package: binding, tokenizer, server, cli
-engine/           locked engine source + make_libsoniva.py + soniva_infer.h
+engine/           locked engine source + make_libsoniva.py + guarded build/verify tools
+                  (build_guarded.py, code_bo.py, verify_bins.py, snv_dryrun.hip)
 tests/            hardening + C-ABI guard regression tests (no GPU needed)
 deploy/           systemd unit + environment example
 pyproject.toml    package metadata (pip install -e .)

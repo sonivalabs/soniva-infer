@@ -14,19 +14,23 @@ forwards with ``loop.call_soon_threadsafe``.
 Generation loop shape (see ``src/snv_body.inc``)::
 
     soniva_prefill(ids)          # leaves the first generated token pending
-    soniva_step(cfg) -> [toks]   # greedy: one MTP round, 1..4 accepted tokens;
-                                 # sampled: one token via the host sampler
+    soniva_step(cfg) -> [toks]   # one speculative round: 1..4 accepted tokens
+                                 # (greedy: argmax accepts; temp>0: exact
+                                 #  rejection sampling; SONIVA_SPEC_SAMPLED=0
+                                 #  forces the plain M=1 host sampler)
     ...                          # repeat until max_tokens / EOS / cancel
     soniva_reset()               # KV / GDN state / rings / history (+ MTP drafter)
 
-``soniva_step`` with ``temperature == 0`` runs the locked MTP speculative round
-(K drafter tokens + an M=4 target verify pass, accepting the longest matching
-prefix) when the drafter is loaded, and returns 1..4 token ids via ``n_out``.
-Any ``temperature > 0`` routes to the plain single-token host sampler: the M=4
-verify pass yields only the per-row argmax, not the full logit vectors exact
-speculative rejection sampling would need.  The library reseeds its xorshift RNG
+``soniva_step`` runs the locked MTP speculative round (K drafter tokens + an M=4
+target verify pass) for greedy requests, accepting the longest matching draft
+prefix, and runs exact speculative rejection sampling for ``temperature > 0``:
+the drafter token is drawn from q, accepted with probability min(1, p(x)/q(x)),
+and the first rejection draws from norm(max(0, p - q)), so the emitted tokens
+follow the target distribution exactly.  The library reseeds its xorshift RNG
 on *every* call carrying ``seed != 0``, so the server passes the seed on the
-first step only and 0 afterwards.
+first step only and 0 afterwards; one stream drives the pending/draft/accept/
+residual draws of a sampled round.  ``SONIVA_SPEC_SAMPLED=0`` routes sampled
+requests to the plain single-token host-sampler path (A/B control arm).
 """
 
 from __future__ import annotations

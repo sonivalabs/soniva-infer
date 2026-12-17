@@ -54,10 +54,20 @@ static soniva_sampling_cfg g_req_cfg = {0.f, 1.f, 0, 1.f, 0u};
 static int32_t g_out_toks[4] = {-1, -1, -1, -1};
 static int g_out_n = 0, g_rc = 0;
 // M3 MTP speculative decode: greedy requests run K drafter tokens + an M=4 target
-// verify pass and return 1..4 accepted tokens per soniva_step. Sampled requests
-// stay on the plain host-sampler path (the M=4 verify pass yields only the per-row
-// argmax, not the four full logit vectors exact rejection sampling would need).
+// verify pass and return 1..4 accepted tokens per soniva_step.
+// v0.3 sampled speculative decode: the same M=4 verify pass already writes its
+// 4 x VOCAB_L target logits per rank (s->vlm_logits); sampled requests now run
+// exact rejection sampling against those logits and the drafter's per-step logits
+// (Leviathan et al.).  SONIVA_SPEC_SAMPLED=0 forces the plain M=1 host sampler.
 static bool g_mtp_greedy = true;
+static bool g_spec_sampled = true;   // SONIVA_SPEC_SAMPLED != 0
+// g_spec_armed: g_pending_tok is a token already decided by a sampled speculative
+// round (sampled / accepted draft / residual / bonus) but not yet fed to the target.
+static bool g_spec_armed = false;
+// pinned host staging for the sampled speculative round:
+//   vlogits [4 rows][TP ranks][VOCAB_L], dlogits [3 draft steps][TP ranks][VOCAB_L]
+static float *g_spec_vlogits_h = nullptr;
+static float *g_spec_dlogits_h = nullptr;
 // per-request speculation counters (reset at prefill); exposed via soniva_mtp_stats
 static long g_mtp_rounds = 0, g_mtp_tokens = 0;
 static int g_mtp_acc[4] = {0, 0, 0, 0};
@@ -94,6 +104,13 @@ static std::map<std::string, double> g_tprof;
 // Greedy (temperature <= 0) never reaches this: the locked device argmax path is
 // used unchanged. Non-greedy pulls the four vocab shards (4 x 62080 f32 = 993 KB)
 // and samples on the host.
+//
+// v0.3: the distribution transform (repetition penalty over the last 256 tokens,
+// temperature, top_k order, top_p nucleus) is factored into snv_build_dist() so
+// the sampled speculative round applies *exactly* the same transform to the
+// target logits p and to the drafter logits q as the plain M=1 sampler.  The
+// rejection rule below is Leviathan et al. (arXiv 2211.17192): accept d ~ q with
+// probability min(1, p(d)/q(d)); on rejection draw from norm(max(0, p - q)).
 static uint64_t g_rng_state = 0x9E3779B97F4A7C15ull;
 static inline uint32_t snv_rand_u32() {
   g_rng_state ^= g_rng_state << 13;
@@ -101,54 +118,150 @@ static inline uint32_t snv_rand_u32() {
   g_rng_state ^= g_rng_state << 17;
   return (uint32_t)(g_rng_state >> 32);
 }
+static inline void snv_rng_reseed(uint32_t seed) {
+  g_rng_state = 0x9E3779B97F4A7C15ull ^ ((uint64_t)seed * 0x2545F4914F6CDD1Dull);
+}
+static inline double snv_uniform() { return (double)snv_rand_u32() / 4294967296.0; }
 
-static int soniva_sample_from_logits(const soniva_sampling_cfg &cfg, const std::vector<int> &hist) {
-  static std::vector<float> lg((size_t)VOCAB);
+// Repetition-penalty window: the last <= 256 token ids of
+//   hist[0..glen) followed by extra[0..nextra)
+// (duplicates kept in order, as the plain sampler applies the penalty per entry).
+static void snv_hist_window(const std::vector<int> &hist, int glen,
+                            const int *extra, int nextra, std::vector<int> &win) {
+  win.clear();
+  const int total = glen + nextra;
+  const int start = std::max(0, total - 256);
+  for (int i = start; i < glen; ++i) win.push_back(hist[i]);
+  for (int i = std::max(0, start - glen); i < nextra; ++i) win.push_back(extra[i]);
+}
+
+// Build the truncated, normalised sampling distribution from `lg` (VOCAB floats,
+// modified in place only for the repetition-penalty window).  Same semantics as
+// the plain sampler: penalty over `win` (per occurrence, in order), temperature,
+// top_k selection under the (logit desc, id asc) total order, softmax, top_p
+// nucleus truncation, normalisation.
+//
+// Temperature is folded into the kept entries only: dividing by temp > 0 is
+// monotone, so the top_k order is unchanged and the whole-vocab scale pass (a
+// 248320-element division per distribution, ~0.2 ms of the old 0.32 ms build)
+// is gone.  idx_out = kept token ids (descending prob), p_out = normalised
+// probabilities.
+static void snv_build_dist(const soniva_sampling_cfg &cfg, const std::vector<int> &win,
+                           float *lg, std::vector<int> &idx_out, std::vector<double> &p_out) {
   static std::vector<int> idx((size_t)VOCAB);
   static std::vector<double> p((size_t)VOCAB);
-  for (int d = 0; d < TP; ++d) {
-    HIP_CHECK(hipSetDevice(d));
-    HIP_CHECK(hipMemcpy(lg.data() + (size_t)d * VOCAB_L, g_lm_logits[d], (size_t)VOCAB_L * 4,
-                        hipMemcpyDeviceToHost));
-  }
-  HIP_CHECK(hipSetDevice(0));
-  if (cfg.seed) g_rng_state = 0x9E3779B97F4A7C15ull ^ ((uint64_t)cfg.seed * 0x2545F4914F6CDD1Dull);
+  static std::vector<float> scaled;
   const float pen = (cfg.repetition_penalty > 0.f) ? cfg.repetition_penalty : 1.f;
   if (pen != 1.f) {
-    const int start = std::max(0, (int)hist.size() - 256);
-    for (int i = start; i < (int)hist.size(); ++i) {
-      const int t = hist[i];
+    for (size_t i = 0; i < win.size(); ++i) {
+      const int t = win[i];
       if (t < 0 || t >= VOCAB) continue;
       lg[t] = (lg[t] > 0.f) ? lg[t] / pen : lg[t] * pen;
     }
   }
   const float temp = (cfg.temperature > 0.f) ? cfg.temperature : 1.f;
-  if (temp != 1.f)
-    for (int i = 0; i < VOCAB; ++i) lg[i] /= temp;
   const int K = (cfg.top_k > 0) ? std::min<int>(cfg.top_k, VOCAB) : VOCAB;
-  std::iota(idx.begin(), idx.end(), 0);
-  auto cmp = [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); };
-  if (K < VOCAB) std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), cmp);
-  else std::sort(idx.begin(), idx.end(), cmp);
-  const double mx = lg[idx[0]];
+  const bool trunc_p = (cfg.top_p > 0.f && cfg.top_p < 1.f);
+  if (K == VOCAB && !trunc_p) {
+    // No truncation (top_k == 0, top_p == 1): skip the sort entirely.  Sampling
+    // only needs the normalised probabilities; enumeration order does not change
+    // the distribution.
+    if (temp != 1.f)
+      for (int i = 0; i < VOCAB; ++i) lg[i] /= temp;
+    double mx = lg[0];
+    for (int i = 1; i < VOCAB; ++i) if (lg[i] > mx) mx = lg[i];
+    p.resize((size_t)VOCAB);
+    double sum = 0.0;
+    for (int i = 0; i < VOCAB; ++i) { p[i] = exp((double)lg[i] - mx); sum += p[i]; }
+    idx_out.resize((size_t)VOCAB);
+    p_out.resize((size_t)VOCAB);
+    for (int i = 0; i < VOCAB; ++i) { idx_out[i] = i; p_out[i] = p[i] / sum; }
+    return;
+  }
+  auto better = [](const std::pair<float, int> &a, const std::pair<float, int> &b) {
+    return a.first > b.first || (a.first == b.first && a.second < b.second);
+  };
+  auto sift_down = [&](std::vector<std::pair<float, int>> &h, int i) {
+    const int n = (int)h.size();
+    for (;;) {
+      const int l = 2 * i + 1, r = 2 * i + 2;
+      int m = i;
+      if (l < n && better(h[m], h[l])) m = l;
+      if (r < n && better(h[m], h[r])) m = r;
+      if (m == i) break;
+      std::swap(h[i], h[m]);
+      i = m;
+    }
+  };
+  if (K < VOCAB) {
+    // Top-K by scan + min-heap of the K best (root = worst kept).  Same set and
+    // order as std::partial_sort under the total order (logit desc, id asc).
+    std::vector<std::pair<float, int>> heap;
+    heap.reserve((size_t)K);
+    for (int i = 0; i < K; ++i) heap.push_back(std::make_pair(lg[i], i));
+    for (int i = K / 2 - 1; i >= 0; --i) sift_down(heap, i);
+    for (int i = K; i < VOCAB; ++i) {
+      const std::pair<float, int> cand(lg[i], i);
+      if (better(cand, heap[0])) { heap[0] = cand; sift_down(heap, 0); }
+    }
+    std::sort(heap.begin(), heap.end(), better);
+    for (int i = 0; i < K; ++i) idx[i] = heap[i].second;
+  } else {
+    std::iota(idx.begin(), idx.end(), 0);
+    auto cmp = [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); };
+    std::sort(idx.begin(), idx.end(), cmp);
+  }
+  scaled.resize((size_t)K);
+  for (int i = 0; i < K; ++i) scaled[i] = lg[idx[i]] / temp;
+  const double mx = scaled[0];
   double sum = 0.0;
-  for (int i = 0; i < K; ++i) { p[i] = exp((double)lg[idx[i]] - mx); sum += p[i]; }
+  for (int i = 0; i < K; ++i) { p[i] = exp((double)scaled[i] - mx); sum += p[i]; }
   int keep = K;
-  if (cfg.top_p > 0.f && cfg.top_p < 1.f) {
+  if (trunc_p) {
     double acc = 0.0;
     for (int i = 0; i < K; ++i) {
       acc += p[i] / sum;
       if (acc >= cfg.top_p) { keep = i + 1; break; }
     }
   }
-  const double r = (double)snv_rand_u32() / 4294967296.0;
-  double acc = 0.0, total = 0.0;
+  double total = 0.0;
   for (int i = 0; i < keep; ++i) total += p[i];
-  for (int i = 0; i < keep; ++i) {
-    acc += p[i] / total;
+  idx_out.assign(idx.begin(), idx.begin() + keep);
+  p_out.resize((size_t)keep);
+  for (int i = 0; i < keep; ++i) p_out[i] = p[i] / total;
+}
+
+// One draw from a distribution built by snv_build_dist(): the same cumulative
+// rule (and the same p[i]/total then running-sum arithmetic) as the plain sampler.
+static int snv_dist_draw(const std::vector<int> &idx, const std::vector<double> &p, double r) {
+  double acc = 0.0;
+  for (size_t i = 0; i < idx.size(); ++i) {
+    acc += p[i];
     if (r < acc) return idx[i];
   }
-  return idx[keep - 1];
+  return idx.empty() ? -1 : idx.back();
+}
+
+// Probability of `tok` in a distribution built by snv_build_dist() (0 if pruned).
+static double snv_dist_prob(const std::vector<int> &idx, const std::vector<double> &p, int tok) {
+  for (size_t i = 0; i < idx.size(); ++i) if (idx[i] == tok) return p[i];
+  return 0.0;
+}
+
+static int soniva_sample_from_logits(const soniva_sampling_cfg &cfg, const std::vector<int> &hist) {
+  static std::vector<float> lg((size_t)VOCAB);
+  for (int d = 0; d < TP; ++d) {
+    HIP_CHECK(hipSetDevice(d));
+    HIP_CHECK(hipMemcpy(lg.data() + (size_t)d * VOCAB_L, g_lm_logits[d], (size_t)VOCAB_L * 4,
+                        hipMemcpyDeviceToHost));
+  }
+  HIP_CHECK(hipSetDevice(0));
+  if (cfg.seed) snv_rng_reseed(cfg.seed);
+  static std::vector<int> win, idx;
+  static std::vector<double> p;
+  snv_hist_window(hist, (int)hist.size(), nullptr, 0, win);
+  snv_build_dist(cfg, win, lg.data(), idx, p);
+  return snv_dist_draw(idx, p, snv_uniform());
 }
 
 // ---------------------------------------------------------------- v0.2 sessions
