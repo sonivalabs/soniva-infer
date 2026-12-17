@@ -1,4 +1,4 @@
-# soniva-infer v0.2.4
+# soniva-infer v0.2.5
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
@@ -10,6 +10,50 @@ v0.2.2 fixes the greedy token-id defect found in 0.2.1: every cross-rank argmax 
 now adds the vocab-shard offset `rank × VOCAB_L`, so greedy decode emits correct global
 token ids and reaches EOS. Everything here is measured on a real 4× R9700 node; numbers
 carry the experiment ledger they came from, and anything not yet verified is labelled.
+
+### What changed in 0.2.5
+
+- **Reservation-first admission (`OPT-SERVE-02`).** The server computes a request's
+  KV/session reservation at arrival — `prompt_tokens + effective max_tokens`, billed at
+  the library's doubling bucket geometry (8192…262144 tokens) — *before* any eviction
+  or prefill. A prompt that extends an existing session slot is charged only the
+  growth between the old and new bucket (the reused prefix is already in the pool).
+  - **Refuse up front, OpenAI-shaped.** An over-`--ctx` reservation answers **HTTP 400**
+    (`"code": "context_length_exceeded"`); a reservation larger than the whole KV pool
+    answers **HTTP 503** (`"code": "insufficient_kv_pool"`). Both are refused before any
+    live session is evicted and before the engine is touched. `max_tokens` near the
+    window is clamped to `ctx − prompt_tokens`, so `prompt + max_tokens` never exceeds
+    `ctx`.
+  - **No premature eviction.** Victims (tiny/cold first, never a session with a request
+    in flight) are *planned*; they are destroyed only once the reservation is certain to
+    fit the pool budget and session count after that eviction. A request that cannot
+    fit yet waits instead of evicting.
+  - **Strict FIFO queue.** The admission gate admits waiters in arrival order; a head
+    waiter that cannot fit (or whose session already has a request in flight) blocks
+    later arrivals instead of being skipped, so small requests cannot starve a large
+    one. One request per engine session key at a time — two concurrent jobs on one
+    session would reset each other's KV/decoder state.
+  - **`rc=-4` (`SONIVA_E_NO_PREFILL`) fixed.** A prompt identical to the session's
+    stored history comes back from `soniva_prefill_begin` as fully reused with no
+    resumable run; the binding now sends it straight to decode instead of calling a
+    prefill slice on a missing run (measured on the live journal: a 255 373-token
+    re-sent prompt failed with `soniva_prefill_slice rc=-4`, 2026-12-16).
+  - Metrics rows gain `reservation_tokens`, `reservation_bytes`,
+    `reservation_marginal_bytes` and `reused_slot`; `/health` gains `refused` and
+    `sessions.reserved_bytes`.
+- **Session-slot isolation (bundled from the 2026-12-14 Python-only fix).** One engine
+  session per caller key let a ~500-token auto-title/summary call overwrite the slot of
+  a 100k-token thread sharing the same credential (measured: the next main turn
+  reported `cache_hit_tokens: 0` and an 827.7 s TTFT). Without an explicit
+  `X-Session-ID` the key is now `<base>#<tag>`: `base` is `user:…` / `key:<sha16>` /
+  `anon`, `tag` a 12-hex hash of the conversation root (first system message, first
+  user message, tool schema). A prompt binds to an existing slot only when that slot's
+  whole history is a prefix of it and the head fingerprint (first `min(hist_len, 2048)`
+  tokens) matches, so a shorter unrelated call can never truncate a long slot. Eviction
+  ranks tiny-before-long and cold-before-hot (`SONIVA_SESSION_HOT_S`, default 900 s).
+  `journalctl` keeps `user=<base>` and adds `slot=<tag>`.
+- Version strings, `pyproject.toml` and the FastAPI app report `0.2.5`. Python only —
+  `libsoniva_infer.so` and the engine source are untouched.
 
 ### What changed in 0.2.4
 
@@ -139,8 +183,10 @@ carry the experiment ledger they came from, and anything not yet verified is lab
 - **Chunked prefill** — 256-token chunks, ~3.4× faster prefill than token-by-token.
 - **Byte-level incremental detokenizer** — multi-byte UTF-8 never breaks mid-stream.
 - **Bounded admission and clean shutdown** — `--max-queue` returns HTTP 429 under
-  load; SIGTERM cancels in-flight prefills and joins the engine thread, so a restart
-  never inherits a working set still held by a dying prefill.
+  load; admission is reservation-first (refuse what can never fit up front, FIFO
+  queueing, eviction only when the reservation is known to fit, one request per session
+  at a time); SIGTERM cancels in-flight prefills and joins the engine thread, so a
+  restart never inherits a working set still held by a dying prefill.
 - **OpenAI-compatible** — works with the `openai` Python SDK and plain `curl`.
 
 
@@ -176,8 +222,22 @@ session's state lives in **VRAM**, in a per-session region sized to its position
 to `ctx`.
 
 A request selects its session by `X-Session-ID`, the OpenAI `user` field, or a hash
-of the bearer key (in that order). One session per key: a new conversation from the
-same key overwrites the previous one.
+of the bearer key (in that order). Without an explicit `X-Session-ID` the key is
+`<base>#<tag>`, where `tag` hashes the conversation root (first system message,
+first user message, tool schema): a main thread keeps one key across turns while an
+interleaved utility call from the same credential hashes elsewhere and gets its own
+slot. A prompt is bound to an existing slot only when that slot's whole history is
+a prefix of it and the head fingerprint matches, so a shorter unrelated call can
+never truncate a long thread.
+
+Admission is **reservation-first**: at arrival the server computes the session's
+post-turn footprint (`prompt_tokens + effective max_tokens`, billed at the
+library's doubling bucket and net of any prefix-reusing slot) and either refuses it
+(HTTP 400 over `ctx`, HTTP 503 over the KV-pool budget — OpenAI error shape, before
+any eviction), queues it in strict FIFO order, or plans the minimal tiny/cold-first
+eviction and admits it. Victims are destroyed only once the reservation is certain
+to fit; a session with a request in flight is never evicted, and a session runs at
+most one request at a time.
 
 On a request the server:
 
@@ -234,7 +294,7 @@ Two things to know:
 
 ```bash
 # build the image (compiles libsoniva_infer.so for gfx1201; no GPU needed to build)
-docker build -t soniva-infer:0.2.4 .
+docker build -t soniva-infer:0.2.5 .
 
 # run — mount the checkpoint at /models and pass through the GPUs.
 # Device passthrough only: never use --privileged (it grants the container the
@@ -245,7 +305,7 @@ docker run --rm -it \
   -e SONIVA_API_KEY="${SONIVA_API_KEY:-}" \
   -p 127.0.0.1:8000:8000 \
   -v /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4:/models \
-  soniva-infer:0.2.4
+  soniva-infer:0.2.5
 ```
 
 The container binds `0.0.0.0` internally (so `-p` can reach it); the publish
@@ -369,7 +429,7 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   runtime venv: pip/setuptools are upgraded at build time and `tokenizers` is
   installed without its unused `huggingface-hub` dependency (whose `filelock`
   pin has advisories with no Python-3.10 fix). Re-run it with
-  `docker run --rm --entrypoint bash soniva-infer:0.2.4 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
+  `docker run --rm --entrypoint bash soniva-infer:0.2.5 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
 - **Residual risk.** The image runs as root inside the container (ROCm device
   access), and there is no per-request rate limit or request-size cap. Treat it
   as a single-tenant server behind a proxy.
@@ -503,6 +563,12 @@ content with `finish_reason: "length"` — the call is not reported.
 - **Engine failures were masked as a clean stop until v0.2.1.** See *What changed in
   0.2.1*: an ABI exception now answers HTTP 500 with a sanitised body instead of
   HTTP 200 / `finish_reason: "stop"` / 0 tokens.
+- **Admission budgets a session, not VRAM.** The reservation is billed against the
+  `--kv-pool-gb × 4 ranks` session-pool budget (`--max-sessions` also applies); a
+  single session's largest bucket (262 144 tokens → 7.66 GB) is below the default
+  27.9 GB node budget, so the over-pool 503 only fires on a node configured with a
+  small pool relative to `--max-ctx`. The refusal is arithmetic, not a VRAM probe: the
+  transient prefill score buffer (up to ~2.2 GiB/card at 256K) is not part of it.
 - **Long context costs quadratically in prefill.** At 262144 tokens prefill is
   4.94 ms/token (1274 s for 258002 tokens) against 2.94 ms/token at 64K, because the
   per-chunk score buffers are written and re-read (≈824 GB of traffic per rank). Decode
@@ -542,6 +608,33 @@ v0.1 failure mode. Measured: 8 in-flight requests cancelled, process exit in
 **7.0 s**, VRAM back to 59 MB/card 3 s later.
 
 ## Verification status
+
+**v0.2.5 (2026-12-16):** Python only — `libsoniva_infer.so` unchanged (`11924f70…`,
+mtime and md5 identical before and after the deploy) and the locked engine source
+untouched. **173/173 tests** on the reference node (27 C-ABI guards, 19 admission,
+42 hardening, 18 reasoning, 7 session isolation, 60 tool-call), 146 with the same
+suite on a controller without the library. `systemctl restart soniva-infer` → engine
+ready in 113.6 s, `/health` 200, `NRestarts=0`, OpenAPI `info.version` `0.2.5`,
+`max_concurrent: 8`, `debug: false`, `tool_calls: true`, `budget_bytes: 6979321856`,
+new `refused: 0` and `sessions.reserved_bytes: 0`. Live smoke through the endpoint:
+
+| case | result |
+| --- | --- |
+| chat | 200 `stop` "Paris", 38 prompt / 2 gen |
+| tool call | 200 `tool_calls`, `content: null`, `terminal {"command": "git status --short"}`, 332 prompt / 29 gen |
+| turn 2 (same session) | 200 `stop` "Tokyo", `cache_hit_tokens 40`, delta 22 |
+| oversized reservation (308 013 tokens > `ctx` 262 144) | **400** in 1.23 s, `"code": "context_length_exceeded"`; `served`, `sessions`, `evicted` and engine `pos` unchanged — refused before eviction, engine untouched |
+| reservation telemetry, fresh slot | prompt 30 + max 16 → `reservation_tokens 46`, `reservation_bytes 795911680`, `reservation_marginal_bytes 795911680`, `reused_slot false` |
+| reservation telemetry, extension | prompt 55 + max 16 → `reservation_tokens 71`, `reservation_bytes 795911680`, marginal 0 (same bucket), `reused_slot true`, `cache_hit_tokens 33` |
+
+The over-pool 503 path (reservation larger than the whole pool) is covered by unit
+tests — on this node the largest possible reservation is 7.66 GB against a 27.9 GB
+node budget, so it cannot trigger with `ctx=262144`. The `rc=-4` class observed in
+the live journal on 2026-12-16 (a 255 373-token prompt re-sent identically →
+`soniva_prefill_slice rc=-4`, plus `soniva_step rc=-4` from a concurrent request on
+the same session) is fixed by the fully-reused-prompt decode path and by admitting
+one request per session key at a time. Ledger: internal lab repo, experiment
+`2026-12-16-soniva-infer-reservation-admission`.
 
 Verified on the reference 4× R9700 node. v0.2.2 library **`67a3904b…`** (generated source
 `45b5c5c8…`, locked engine source `14538a1d…` untouched): **81 tests** (36 hardening incl.

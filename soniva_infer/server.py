@@ -7,14 +7,29 @@ Design (v0.2):
 * requests are serialised by an ``asyncio.Semaphore(1)`` and queued in the
   engine's job queue, so concurrent hits queue instead of crashing; the queue is
   bounded (``--max-queue``) and overflow is refused with HTTP 429;
-* each request carries a **session key** (``X-Session-ID`` header, OpenAI ``user``
-  field, or a hash of the bearer key).  One session per user: the engine binds
-  that user's state into the VRAM working set (offloading whichever session was
-  hot to pinned host RAM) and prefills only the delta against the stored history,
-  so an interleaved turn costs a state swap plus a few hundred tokens instead of
-  a full prefill;
-* sessions beyond ``--max-sessions`` / ``--kv-pool-gb`` are dropped
-  least-recently-used first;
+* each request carries a **session key**: an explicit ``X-Session-ID`` verbatim,
+  otherwise the caller identity (OpenAI ``user`` or a hash of the bearer key)
+  scoped by the conversation root (first system + first user message).  The engine
+  binds one session per key into the VRAM working set and prefills only the delta
+  against the stored history, so an interleaved turn costs a state swap plus a few
+  hundred tokens instead of a full prefill.  Root scoping keeps a 500-token
+  title/summary call from overwriting the slot of a 100k-token thread that shares
+  the same caller;
+* a prompt is routed back to an existing slot only when it *extends* that slot
+  (the slot's history is a prefix of the prompt and the head fingerprint matches),
+  so a shorter unrelated call always allocates its own slot instead of truncating
+  a long one;
+* sessions beyond ``--max-sessions`` / ``--kv-pool-gb`` are dropped tiny-first
+  (coldest first within a rank), so a utility slot is recycled before a hot
+  100k-token thread is torn down;
+* admission is **reservation-first**: the KV/session reservation
+  (``prompt_tokens + effective max_tokens``, billed at the library's bucket
+  geometry and net of any prefix-reusing slot) is computed at arrival.  A
+  request whose reservation can never fit the pool or ``ctx`` is refused with
+  an OpenAI-format 400/503 before any eviction or engine call; the admission
+  gate is strict FIFO (the oldest waiter that cannot fit blocks later arrivals,
+  so small requests cannot starve a large one) and only evicts victims once the
+  reservation is certain to fit after the planned eviction;
 * the decode loop runs on the serving thread and pushes token ids into an
   ``asyncio.Queue`` via ``call_soon_threadsafe``; uvicorn only wakes to
   detokenize and write an SSE frame, so HTTP overhead does not enter the
@@ -45,9 +60,11 @@ import math
 import os
 import re
 import secrets
+import struct
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
@@ -81,6 +98,18 @@ TOKEN_TIMEOUT = float(os.environ.get("SONIVA_TOKEN_TIMEOUT", "600"))
 _SESS_KV_B_PER_TOKEN_PER_RANK = 6760
 _SESS_FIXED_B_PER_RANK = 143_600_000
 _SESS_RANKS = 4
+# The library grows a session's KV region by doubling from 8192 up to ctx
+# (`session_ensure`, engine/snv_body.inc), so admission bills the bucket.
+_SESS_BUCKET_MIN = 8192
+_SESS_BUCKET_MAX = 262144
+
+
+def _session_bucket_tokens(hist_len: int) -> int:
+    """KV bucket (tokens) the library bills for a session of `hist_len` tokens."""
+    cap = _SESS_BUCKET_MIN
+    while cap < hist_len and cap < _SESS_BUCKET_MAX:
+        cap *= 2
+    return cap
 
 
 def _est_session_bytes(hist_len: int) -> int:
@@ -89,10 +118,115 @@ def _est_session_bytes(hist_len: int) -> int:
     The library grows its KV region by doubling from 8192 up to ctx, so bill the
     bucket, not the exact length.
     """
-    cap = 8192
-    while cap < hist_len and cap < 262144:
-        cap *= 2
+    cap = _session_bucket_tokens(hist_len)
     return _SESS_RANKS * (_SESS_KV_B_PER_TOKEN_PER_RANK * cap + _SESS_FIXED_B_PER_RANK)
+
+
+@dataclass(frozen=True)
+class Reservation:
+    """KV/session footprint one request reserves at arrival.
+
+    ``post_turn_tokens`` bounds the session's history after the turn:
+    ``prompt_tokens + effective max_tokens`` (the cap is already clamped to
+    ``ctx - prompt_tokens``).  ``bytes`` is that footprint at the library's
+    bucket geometry; ``marginal_bytes`` is what the pool must *additionally*
+    hold when the prompt extends an existing slot, because the slot's current
+    bucket is already charged to the pool.  ``reused_hist_len`` is not None
+    exactly when the request binds to (extends) an existing session slot.
+    """
+
+    prompt_tokens: int = 0
+    max_tokens: int = 0
+    post_turn_tokens: int = 0
+    bytes: int = 0
+    marginal_bytes: int = 0
+    reused_hist_len: Optional[int] = None
+    session_key: str = ""
+
+    @property
+    def reused_slot(self) -> bool:
+        return self.reused_hist_len is not None
+
+
+def _reservation(
+    prompt_tokens: int,
+    max_tokens: int,
+    *,
+    existing_hist_len: Optional[int] = None,
+    session_key: str = "",
+) -> Reservation:
+    """Compute the KV/session reservation for one request at arrival.
+
+    ``max_tokens`` must be the *effective* cap: already clamped to
+    ``ctx - prompt_tokens`` by :func:`_max_tokens`.  When the prompt extends an
+    existing slot (prefix reuse) the slot already occupies
+    ``_est_session_bytes(existing_hist_len)`` of the pool, so only the growth
+    between the old and the new bucket is charged as the marginal reservation.
+    """
+    prompt_tokens = int(prompt_tokens)
+    max_tokens = int(max_tokens)
+    post = prompt_tokens + max_tokens
+    total = _est_session_bytes(post)
+    old = _est_session_bytes(int(existing_hist_len)) if existing_hist_len is not None else 0
+    return Reservation(
+        prompt_tokens=prompt_tokens,
+        max_tokens=max_tokens,
+        post_turn_tokens=post,
+        bytes=total,
+        marginal_bytes=max(0, total - old),
+        reused_hist_len=existing_hist_len,
+        session_key=session_key,
+    )
+
+
+def _check_reservation(reservation: Reservation) -> None:
+    """Refuse up front what can never fit — before any eviction or engine work.
+
+    400 when ``prompt + effective max_tokens`` exceeds ``ctx`` (the clamp in
+    :func:`_max_tokens` makes this an invariant guard), 503 when the session's
+    post-turn footprint is larger than the whole KV pool budget: no eviction
+    can make room for it, so it is refused before anything is destroyed.
+    """
+    ctx = _eng().ctx
+    if reservation.post_turn_tokens > ctx:
+        raise AdmissionRefused(
+            400,
+            f"prompt of {reservation.prompt_tokens} tokens + max_tokens "
+            f"{reservation.max_tokens} exceeds ctx={ctx}",
+            code="context_length_exceeded",
+        )
+    if reservation.bytes > STATE.host_budget_bytes:
+        STATE.refused += 1
+        raise _pool_refusal(reservation)
+
+
+def _reserve_for(prompt_ids: list[int], max_tokens: int, session_key: str) -> Reservation:
+    """Compute the reservation at arrival and refuse it up front if it can never fit."""
+    slot = STATE.sessions.get(session_key)
+    reservation = _reservation(
+        len(prompt_ids),
+        max_tokens,
+        existing_hist_len=slot.hist_len if slot is not None else None,
+        session_key=session_key,
+    )
+    _check_reservation(reservation)
+    return reservation
+
+
+# ------------------------------------------------------------------- sessions
+# The library binds one engine session per key (``soniva_session_create(key)``)
+# and reuses the longest prefix of that session's stored history.  Two
+# conversations sharing a key therefore truncate each other: a ~500-token
+# utility call (auto-title / summary) landing between two turns of a 100k-token
+# thread rewrote that slot, and the next main turn cold-prefilled from zero.
+# Keys are scoped by conversation root, and only prompts that safely *extend* a
+# slot are routed back to it.
+_SESS_HEAD_TOKENS = 2048    # tokens fingerprinted to prove "this prompt extends the slot"
+_SESS_ROOT_CHARS = 4096     # per-message cap when hashing the conversation root
+_SESS_SMALL_TOKENS = 4096   # a slot at or below this is a "tiny utility" slot
+# A slot used within this window is hot: eviction recycles cold slots first
+# within a size rank, so a hot thread is not torn down between its turns.
+HOT_WINDOW_S = float(os.environ.get("SONIVA_SESSION_HOT_S", "900"))
 
 
 # --------------------------------------------------------------------------- state
@@ -102,6 +236,14 @@ class SessionInfo:
     hist_len: int = 0
     last_used: float = 0.0
     swaps: int = 0
+    # Fingerprint of the first ``head_len`` prompt tokens of the slot's history.
+    # ``_session_scope`` only reuses a slot whose head matches, so an unrelated
+    # prompt with a shared system message cannot bind to a long thread.
+    head_fp: bytes = b""
+    head_len: int = 0
+    # Set when a grant has selected this slot as an eviction victim but the
+    # engine has not destroyed it yet: it is off the victim list until then.
+    evicting: bool = False
 
 
 @dataclass
@@ -117,6 +259,7 @@ class ServingState:
     rejected: int = 0
     evicted: int = 0
     errored: int = 0
+    refused: int = 0
     sem: Optional[asyncio.Semaphore] = None
     metrics_path: Optional[str] = None
     # v0.2 admission / session policy
@@ -127,6 +270,10 @@ class ServingState:
     sessions: dict[str, SessionInfo] = field(default_factory=dict)
     active_keys: set = field(default_factory=set)
     active_cancels: set = field(default_factory=set)
+    # Bytes admitted requests will add to the pool beyond what STATE.sessions
+    # already charges (their marginal reservations), released on completion.
+    reserved_bytes: int = 0
+    admission: Optional[Any] = None
     stopping: bool = False
     drain_reason: str = ""
 
@@ -160,6 +307,44 @@ class EngineFailure(Exception):
     def __init__(self, meta: dict) -> None:
         super().__init__(meta.get("engine_error") or "engine failure")
         self.meta = meta
+
+
+class AdmissionRefused(HTTPException):
+    """A request refused before admission, with an OpenAI-format error body.
+
+    Subclasses HTTPException so the ordinary validation tests and FastAPI's
+    routing still see one exception type; the handler registered on the app
+    rewrites it into ``{"error": {"message", "type", "code", "param"}}``.
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        *,
+        code: str,
+        err_type: str = "invalid_request_error",
+        headers: Optional[dict] = None,
+    ) -> None:
+        super().__init__(status_code=status_code, detail=message, headers=headers)
+        self.message = message
+        self.code = code
+        self.err_type = err_type
+
+
+def _pool_refusal(reservation: Reservation) -> AdmissionRefused:
+    """HTTP 503: this reservation needs more than the whole KV pool budget."""
+    return AdmissionRefused(
+        503,
+        (
+            f"request reservation of {reservation.post_turn_tokens} tokens "
+            f"({reservation.prompt_tokens} prompt + {reservation.max_tokens} max_tokens) "
+            f"needs {reservation.bytes / (1 << 30):.2f} GiB; the KV pool budget is "
+            f"{STATE.host_budget_bytes / (1 << 30):.2f} GiB"
+        ),
+        code="insufficient_kv_pool",
+        err_type="server_error",
+    )
 
 
 class _Metrics:
@@ -268,11 +453,13 @@ class CompletionRequest(BaseModel):
 
 # --------------------------------------------------------------------------- helpers
 def _user_key(request: Request, body: Any) -> str:
-    """Session key: X-Session-ID > OpenAI `user` > bearer-key hash > "anon".
+    """Caller identity: X-Session-ID > OpenAI `user` > bearer-key hash > "anon".
 
-    One session per key, so two conversations sharing a key overwrite each
-    other.  The bearer hash keeps different API keys apart when no explicit id
-    is sent.
+    This is the *base* of the session key: it identifies who is calling, and is
+    what journalctl shows as ``user=``.  Without an explicit ``X-Session-ID`` it
+    is scoped per conversation root by :func:`_session_scope`, because one
+    session per key lets two conversations of the same caller overwrite each
+    other.
     """
     sid = request.headers.get("x-session-id")
     if sid and sid.strip():
@@ -284,6 +471,99 @@ def _user_key(request: Request, body: Any) -> str:
     if auth.strip():
         return "key:" + hashlib.sha256(auth.strip().encode("utf-8")).hexdigest()[:16]
     return "anon"
+
+
+def _as_text(content: Any) -> str:
+    """Message content as text: strings verbatim, structured parts as JSON."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    return json.dumps(content, ensure_ascii=False, sort_keys=True)
+
+
+def _head_fp(prompt_ids: list[int], n: int) -> bytes:
+    """Digest of the first ``n`` prompt tokens (the engine's cache granularity)."""
+    n = max(0, min(int(n), len(prompt_ids)))
+    if n == 0:
+        return b""
+    return hashlib.sha256(struct.pack(f"<{n}I", *prompt_ids[:n])).digest()
+
+
+def _root_tag(messages: Optional[list[dict]], tools: Optional[list]) -> str:
+    """Stable 12-hex tag for a conversation root.
+
+    The root is the first system message plus the first user message (and the
+    tool schema, which the template renders into the prefix).  Append-only
+    growth — assistant replies, tool results, later user turns — leaves it
+    unchanged, so a main thread keeps one key across turns, while an unrelated
+    utility call hashes to a different key and gets its own slot.
+    """
+    parts: list[str] = []
+    for m in messages or ():
+        role = m.get("role")
+        content = _as_text(m.get("content"))[:_SESS_ROOT_CHARS]
+        if role == "system" and not parts:
+            parts.append("system\x00" + content)
+        elif role == "user":
+            parts.append("user\x00" + content)
+            break
+    if not parts:
+        return "r000000000000"
+    if tools:
+        blob = json.dumps(tools, ensure_ascii=False, sort_keys=True)
+        parts.append("tools\x00" + hashlib.sha256(blob.encode("utf-8")).hexdigest())
+    return "r" + hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
+def _session_scope(
+    request: Request,
+    body: Any,
+    prompt_ids: list[int],
+    messages: Optional[list[dict]] = None,
+    tools: Optional[list] = None,
+) -> tuple[str, str]:
+    """Return ``(caller_base, session_key)`` for this request.
+
+    An explicit ``X-Session-ID`` is the caller's own per-thread separator and is
+    used verbatim.  Otherwise the key is ``<base>#<slot>``: an existing slot this
+    prompt *extends* (its whole cached history is a prefix of the prompt and the
+    head fingerprint matches), else a new slot named after the conversation root.
+
+    The extension rule is what protects a long thread: a ~500-token utility call
+    is shorter than that thread's history, so it can never bind to — and
+    truncate — the 100k-token slot.  A prompt that extends several slots picks
+    the one with the longest cached history, i.e. the most reuse.
+    """
+    base = _user_key(request, body)
+    if base.startswith("sid:"):
+        return base, base
+
+    best: Optional[str] = None
+    best_len = -1
+    for key, info in STATE.sessions.items():
+        if not key.startswith(base + "#"):
+            continue
+        if not info.head_fp or info.head_len > len(prompt_ids):
+            continue
+        if info.hist_len > len(prompt_ids):
+            continue  # binding would truncate this slot's cached history
+        if _head_fp(prompt_ids, info.head_len) != info.head_fp:
+            continue
+        if info.hist_len > best_len:
+            best, best_len = key, info.hist_len
+    if best is not None:
+        return base, best
+
+    tag = _root_tag(messages, tools) if messages is not None else "p" + _head_fp(
+        prompt_ids, min(len(prompt_ids), 512)
+    ).hex()[:12]
+    return base, f"{base}#{tag}"
+
+
+def _slot_name(base: str, key: str) -> str:
+    """Slot suffix for logs: ``r1a2b3c4d5e6f``, or ``-`` for an explicit sid."""
+    return key[len(base) + 1:] if key.startswith(base + "#") else "-"
 
 
 def begin_drain(reason: str) -> None:
@@ -305,6 +585,10 @@ def begin_drain(reason: str) -> None:
     n = len(STATE.active_cancels)
     for ev in list(STATE.active_cancels):
         ev.set()
+    gate = STATE.admission
+    queued = gate.fail_waiters(f"server draining ({reason}); retry shortly") if gate is not None else 0
+    if queued:
+        log.warning("drain (%s): refused %d queued request(s)", reason, queued)
     log.warning("drain (%s): cancelled %d in-flight request(s)", reason, n)
 
 
@@ -312,40 +596,272 @@ def _session_total_bytes() -> int:
     return sum(_est_session_bytes(s.hist_len) for s in STATE.sessions.values())
 
 
-async def _evict_sessions(exclude: Optional[str], active: Optional[set] = None) -> None:
-    """Drop least-recently-used sessions until both caps are satisfied.
+def _evict_rank(info: SessionInfo, now: float) -> tuple:
+    """Eviction order key: utility slots first, long threads last.
 
-    Runs while holding a serving slot.  Sessions with a request in flight are
-    never evicted: the engine may be holding their state in the working set or
-    in a suspended prefill run.
+    A 500-token title/summary slot is worthless once answered and costs seconds
+    to rebuild; a 100k-token coding thread costs minutes of prefill.  Rank 0 =
+    tiny and cold, 1 = tiny and hot, 2 = long and cold, 3 = long and hot.
+    Within a rank the least recently used goes first.
+    """
+    tiny = info.hist_len <= _SESS_SMALL_TOKENS
+    cold = (now - info.last_used) >= HOT_WINDOW_S
+    if tiny:
+        rank = 0 if cold else 1
+    else:
+        rank = 2 if cold else 3
+    return (rank, info.last_used, info.hist_len)
+
+
+@dataclass
+class _EvictionPlan:
+    """Victims an admission would evict, and the footprint after that."""
+
+    victims: list = field(default_factory=list)
+    bytes_after: int = 0
+    count_after: int = 0
+
+
+def _projected_session_count(
+    victims: list, session_key: str, active: Optional[set] = None
+) -> int:
+    """Sessions resident once this request's slot exists and `victims` are gone."""
+    active = STATE.active_keys if active is None else active
+    live = len(STATE.sessions) - len(victims)
+    known = set(STATE.sessions) | set(active)
+    add = 0 if session_key in known else 1
+    inflight_new = sum(
+        1 for k in active if k not in STATE.sessions and k != session_key
+    )
+    return max(0, live) + inflight_new + add
+
+
+def _plan_eviction(
+    reservation: Reservation,
+    session_key: str,
+    *,
+    active: Optional[set] = None,
+    now: Optional[float] = None,
+) -> Optional[_EvictionPlan]:
+    """Select the victims that make ``reservation`` fit — planning only.
+
+    Nothing is destroyed here: a plan is returned only when the reservation
+    fits (the pool budget and the session count) after evicting that minimal
+    victim list; ``None`` means it does not fit even after evicting every
+    eligible session.  Victims are ranked tiny/cold first (:func:`_evict_rank`),
+    so a utility slot is recycled before a long thread, and a session with a
+    request in flight — or already selected for eviction — is never a candidate.
+    """
+    active = STATE.active_keys if active is None else active
+    now = time.monotonic() if now is None else now
+    budget = STATE.host_budget_bytes
+    total = _session_total_bytes() + STATE.reserved_bytes + reservation.marginal_bytes
+    count = _projected_session_count([], session_key, active)
+    if total <= budget and count <= STATE.max_sessions:
+        return _EvictionPlan([], total, count)
+    candidates = [
+        k
+        for k, info in STATE.sessions.items()
+        if k != session_key and k not in active and not info.evicting
+    ]
+    candidates.sort(key=lambda k: _evict_rank(STATE.sessions[k], now))
+    victims: list = []
+    for k in candidates:
+        victims.append(k)
+        total -= _est_session_bytes(STATE.sessions[k].hist_len)
+        count = _projected_session_count(victims, session_key, active)
+        if total <= budget and count <= STATE.max_sessions:
+            return _EvictionPlan(victims, total, count)
+    return None
+
+
+async def _destroy_victims(victims: list) -> None:
+    """Destroy evicted sessions on the engine thread, then drop them from the table."""
+    eng = STATE.engine
+    for key, info in victims:
+        try:
+            if eng is not None:
+                await asyncio.wrap_future(eng.session_destroy(info.handle))
+            STATE.evicted += 1
+            log.info(
+                "evicted session %s (handle %d, hist %d, ~%.1f GiB host, rank %d)",
+                key,
+                info.handle,
+                info.hist_len,
+                _est_session_bytes(info.hist_len) / (1 << 30),
+                _evict_rank(info, time.monotonic())[0],
+            )
+        except Exception:
+            log.exception("evicting session %s failed", key)
+        finally:
+            if STATE.sessions.get(key) is info:
+                STATE.sessions.pop(key, None)
+
+
+@dataclass
+class _Waiter:
+    reservation: Reservation
+    session_key: str
+    future: Any = None
+
+
+@dataclass
+class Grant:
+    """An admitted request: its reservation and the victims it must destroy."""
+
+    reservation: Reservation
+    session_key: str
+    victims: list = field(default_factory=list)
+    gate: Optional["AdmissionGate"] = None
+    released: bool = False
+
+
+class AdmissionGate:
+    """Reservation-first admission: FIFO, capacity-aware, no premature eviction.
+
+    A request is admitted only when (a) a concurrency slot is free, (b) it is
+    the oldest waiter — the queue head, (c) no grant is active on the same
+    session key (one request per engine session at a time: the session's KV
+    and decoder state are shared) and (d) its reservation fits the pool
+    budget and session count after evicting the minimal ranked victim list (or
+    already fits).  A head waiter that cannot fit blocks later arrivals even if
+    one of them would fit, so a stream of small requests cannot starve a large
+    one.  Victims are only *selected* here; they are destroyed by the granted
+    request before its engine call, and only once the fit is certain.
+    """
+
+    def __init__(self, max_concurrent: int) -> None:
+        self.max_concurrent = max(1, int(max_concurrent))
+        self.active = 0
+        self._waiters: "deque[_Waiter]" = deque()
+        self._grants: list[Grant] = []
+
+    def waiting(self) -> int:
+        return len(self._waiters)
+
+    async def acquire(self, reservation: Reservation, session_key: str) -> Grant:
+        """Wait for a FIFO admission grant for `reservation`.
+
+        A reservation larger than the whole pool can never fit: refuse it here
+        (503) without queueing, so it never blocks or evicts anything.
+        """
+        if reservation.bytes > STATE.host_budget_bytes:
+            STATE.refused += 1
+            raise _pool_refusal(reservation)
+        loop = asyncio.get_running_loop()
+        waiter = _Waiter(reservation, session_key, loop.create_future())
+        self._waiters.append(waiter)
+        self._pump()
+        try:
+            return await waiter.future
+        except asyncio.CancelledError:
+            if waiter in self._waiters:
+                self._waiters.remove(waiter)
+                self._pump()
+            elif waiter.future.done() and not waiter.future.cancelled():
+                # Granted in the same loop tick the waiter was cancelled: give
+                # the slot back instead of leaking a concurrency seat.
+                try:
+                    self.release(waiter.future.result())
+                except Exception:
+                    pass
+            raise
+
+    def _pump(self) -> None:
+        """Admit waiters strictly in arrival order while slots are free."""
+        while self._waiters and self.active < self.max_concurrent:
+            w = self._waiters[0]
+            if w.session_key in STATE.active_keys:
+                # One request per engine session at a time: a session's KV and
+                # decoder state are shared, so a second job on the same slot
+                # would reset the first mid-prefill/decode (the rc=-4 class).
+                # The head waits for its own key's grant to release; later
+                # arrivals wait behind it (strict FIFO).
+                break
+            plan = _plan_eviction(w.reservation, w.session_key)
+            if plan is None:
+                if self.active == 0:
+                    # Nothing in flight can free room: it can never fit.
+                    self._waiters.popleft()
+                    STATE.refused += 1
+                    if not w.future.done():
+                        w.future.set_exception(_pool_refusal(w.reservation))
+                break
+            self._waiters.popleft()
+            victims = []
+            for k in plan.victims:
+                info = STATE.sessions.get(k)
+                if info is not None and not info.evicting:
+                    info.evicting = True
+                    victims.append((k, info))
+            grant = Grant(w.reservation, w.session_key, victims, gate=self)
+            self.active += 1
+            self._grants.append(grant)
+            STATE.reserved_bytes += w.reservation.marginal_bytes
+            STATE.active_keys.add(w.session_key)
+            if not w.future.done():
+                w.future.set_result(grant)
+
+    def release(self, grant: Grant) -> None:
+        """Give the concurrency slot back and let the next waiter be evaluated."""
+        if grant.released:
+            return
+        grant.released = True
+        self.active = max(0, self.active - 1)
+        try:
+            self._grants.remove(grant)
+        except ValueError:
+            pass
+        STATE.reserved_bytes = max(
+            0, STATE.reserved_bytes - grant.reservation.marginal_bytes
+        )
+        if all(g.session_key != grant.session_key for g in self._grants):
+            STATE.active_keys.discard(grant.session_key)
+        self._pump()
+
+    def fail_waiters(self, message: str, status_code: int = 503) -> int:
+        """Refuse every queued waiter (drain): nobody stays pinned on an exit."""
+        n = 0
+        while self._waiters:
+            w = self._waiters.popleft()
+            if not w.future.done():
+                w.future.set_exception(
+                    AdmissionRefused(status_code, message, code="server_draining")
+                )
+                n += 1
+        return n
+
+
+def _gate() -> AdmissionGate:
+    """Process-wide admission gate, rebuilt if ``max_concurrent`` changed."""
+    gate = STATE.admission
+    if gate is None or getattr(gate, "max_concurrent", None) != max(1, STATE.max_concurrent):
+        gate = AdmissionGate(STATE.max_concurrent)
+        STATE.admission = gate
+    return gate
+
+
+async def _evict_sessions(exclude: Optional[str], active: Optional[set] = None) -> None:
+    """Drop sessions until both caps are satisfied (a reservation of nothing).
+
+    Kept as the no-reservation entry point: the admission gate uses
+    :func:`_plan_eviction` directly with the request's reservation, and only
+    evicts when the reservation is known to fit after the planned victims.
     """
     eng = STATE.engine
     if eng is None or not eng.has_sessions:
         return
-    active = active or set()
-    while True:
-        total = _session_total_bytes()
-        over_bytes = total > STATE.host_budget_bytes
-        over_count = len(STATE.sessions) >= STATE.max_sessions and exclude not in STATE.sessions
-        if not (over_bytes or over_count):
-            return
-        victims = [k for k in STATE.sessions if k != exclude and k not in active]
-        if not victims:
-            return
-        victim = min(victims, key=lambda k: STATE.sessions[k].last_used)
-        info = STATE.sessions.pop(victim)
-        try:
-            await asyncio.wrap_future(eng.session_destroy(info.handle))
-            STATE.evicted += 1
-            log.info(
-                "evicted session %s (handle %d, hist %d, ~%.1f GiB host)",
-                victim,
-                info.handle,
-                info.hist_len,
-                _est_session_bytes(info.hist_len) / (1 << 30),
-            )
-        except Exception:
-            log.exception("evicting session %s failed", victim)
+    active = set() if active is None else active
+    plan = _plan_eviction(Reservation(), exclude or "", active=active)
+    if plan is None or not plan.victims:
+        return
+    victims = []
+    for k in plan.victims:
+        info = STATE.sessions.get(k)
+        if info is not None and not info.evicting:
+            info.evicting = True
+            victims.append((k, info))
+    await _destroy_victims(victims)
 
 
 def _norm_stop(stop: Any) -> list[str]:
@@ -372,15 +888,22 @@ def _finite(name: str, value: Any) -> float:
 
 
 def _max_tokens(body: Any, prompt_len: int) -> int:
-    """Validate max_tokens against ctx before the prompt reaches the C ABI."""
+    """Validate max_tokens against ctx before the prompt reaches the C ABI.
+
+    The cap is clamped to ``ctx - prompt_len`` so the reservation
+    (``prompt_len + effective max_tokens``) never exceeds ``ctx``: a request
+    near the window is clamped to the room that is actually left, and one that
+    fills the window is refused (400) before any prefill can run.
+    """
     ctx = _eng().ctx
     if prompt_len <= 0:
         raise HTTPException(400, "empty prompt")
     if prompt_len >= ctx:
-        raise HTTPException(
+        raise AdmissionRefused(
             400,
             f"prompt of {prompt_len} tokens does not fit ctx={ctx} "
             "(at least one output token must fit)",
+            code="context_length_exceeded",
         )
     # OpenAI clients send one or the other; `max_completion_tokens` wins when
     # both are present (it is the newer field). Explicit None checks keep a
@@ -405,10 +928,11 @@ def _validate_prompt_ids(prompt_ids: list[int]) -> None:
     if not prompt_ids:
         raise HTTPException(400, "empty prompt")
     if len(prompt_ids) >= ctx:
-        raise HTTPException(
+        raise AdmissionRefused(
             400,
             f"prompt of {len(prompt_ids)} tokens does not fit ctx={ctx} "
             "(at least one output token must fit)",
+            code="context_length_exceeded",
         )
     vocab = _eng().vocab or _tok().vocab_size
     for tid in prompt_ids:
@@ -489,10 +1013,12 @@ class GenerationStream:
         ignore_eos: bool,
         kind: str,
         session_key: str = "anon",
+        user_base: str = "",
         split_reasoning: bool = True,
         start_in_think: bool = False,
         tool_calls: bool = False,
         tool_schemas: Optional[dict] = None,
+        reservation: Optional[Reservation] = None,
     ) -> None:
         self.request = request
         self.prompt_ids = prompt_ids
@@ -506,6 +1032,21 @@ class GenerationStream:
         self.ignore_eos = ignore_eos
         self.kind = kind
         self.session_key = session_key
+        # Reservation-first admission: the route computes this at arrival from
+        # the prompt, the effective max_tokens and any slot the prompt extends;
+        # constructing the stream directly still gets a correct default.
+        if reservation is None:
+            slot = STATE.sessions.get(session_key)
+            reservation = _reservation(
+                len(prompt_ids),
+                max_tokens,
+                existing_hist_len=slot.hist_len if slot is not None else None,
+                session_key=session_key,
+            )
+        self.reservation = reservation
+        # ``user_base`` is the caller identity without the slot suffix: journalctl
+        # shows it as user=, with slot= naming the conversation slot.
+        self.user_base = user_base or session_key
         self.meta: Optional[dict] = None
         self.text = ""
         self.content = ""
@@ -604,9 +1145,12 @@ class GenerationStream:
                 return out
             return ""
 
-        # Admission: bounded queue, then one serving slot.  Queue depth is
-        # checked before waiting, so a swarm of agents gets 429 instead of
-        # unbounded latency.
+        # Admission (OPT-SERVE-02): the KV reservation was computed at arrival.
+        # Queue depth is bounded before waiting, so a swarm of agents gets 429
+        # instead of unbounded latency.  The admission gate then admits in
+        # arrival order (strict FIFO: a head that cannot fit blocks later
+        # arrivals), plans evictions before destroying anything, and the
+        # granted request destroys its victims only once the fit is certain.
         if STATE.stopping:
             raise HTTPException(
                 503, f"server draining ({STATE.drain_reason}); retry shortly"
@@ -622,65 +1166,66 @@ class GenerationStream:
 
         STATE.inflight += 1
         STATE.waiting += 1
-        acquired = False
+        grant: Optional[Grant] = None
+        gate = _gate()
         STATE.active_cancels.add(cancel)
         watcher: Optional[asyncio.Task] = None
         t_admit = time.perf_counter()
         try:
-            sem = STATE.sem
-            assert sem is not None
-            async with sem:
-                acquired = True
-                queue_wait_ms = (time.perf_counter() - t_admit) * 1e3
-                STATE.waiting -= 1
-                await _evict_sessions(exclude=self.session_key, active=STATE.active_keys)
-                # A client that gave up while queued should not cost a prefill.
-                if await self.request.is_disconnected():
+            grant = await gate.acquire(self.reservation, self.session_key)
+            queue_wait_ms = (time.perf_counter() - t_admit) * 1e3
+            STATE.waiting -= 1
+            if grant.victims:
+                # Destroy the planned victims only now that the admission is
+                # certain, then let the gate re-evaluate the queue.
+                await _destroy_victims(grant.victims)
+                gate._pump()
+            # A client that gave up while queued should not cost a prefill.
+            if await self.request.is_disconnected():
+                cancelled = True
+                return
+            watcher = asyncio.create_task(watch_disconnect())
+            fut = engine.generate(
+                self.prompt_ids,
+                max_tokens=self.max_tokens,
+                temperature=self.temperature,
+                top_p=self.top_p,
+                top_k=self.top_k,
+                repetition_penalty=self.repetition_penalty,
+                seed=self.seed,
+                eos_ids=eos,
+                cancel=cancel,
+                on_token=on_token,
+                on_end=on_end,
+                session_key=self.session_key,
+            )
+            self._queue_wait_ms = queue_wait_ms
+            while True:
+                try:
+                    item = await asyncio.wait_for(q.get(), timeout=TOKEN_TIMEOUT)
+                except asyncio.TimeoutError:
+                    log.warning("req %s: no token for %.0fs, aborting", self.rid, TOKEN_TIMEOUT)
                     cancelled = True
-                    return
-                watcher = asyncio.create_task(watch_disconnect())
-                STATE.active_keys.add(self.session_key)
-                fut = engine.generate(
-                    self.prompt_ids,
-                    max_tokens=self.max_tokens,
-                    temperature=self.temperature,
-                    top_p=self.top_p,
-                    top_k=self.top_k,
-                    repetition_penalty=self.repetition_penalty,
-                    seed=self.seed,
-                    eos_ids=eos,
-                    cancel=cancel,
-                    on_token=on_token,
-                    on_end=on_end,
-                    session_key=self.session_key,
-                )
-                self._queue_wait_ms = queue_wait_ms
-                while True:
-                    try:
-                        item = await asyncio.wait_for(q.get(), timeout=TOKEN_TIMEOUT)
-                    except asyncio.TimeoutError:
-                        log.warning("req %s: no token for %.0fs, aborting", self.rid, TOKEN_TIMEOUT)
-                        cancelled = True
-                        cancel.set()
-                        engine.cancel()
-                        break
-                    if item[0] == "end":
-                        res = item[1]
-                        break
-                    if item[0] == "disconnect":
-                        cancelled = True
-                        break
-                    _, tid, _ts = item
-                    out = take(detok.push(tid))
-                    if out:
-                        for kind, piece in self._route(out):
-                            yield kind, piece
-                if res is not None and not cancelled:
-                    out = take(detok.flush(), final=True)
-                    # Always route the final flush: the tool-call parser may hold
-                    # state even when the detokenizer had nothing buffered.
-                    for kind, piece in self._route(out, final=True):
+                    cancel.set()
+                    engine.cancel()
+                    break
+                if item[0] == "end":
+                    res = item[1]
+                    break
+                if item[0] == "disconnect":
+                    cancelled = True
+                    break
+                _, tid, _ts = item
+                out = take(detok.push(tid))
+                if out:
+                    for kind, piece in self._route(out):
                         yield kind, piece
+            if res is not None and not cancelled:
+                out = take(detok.flush(), final=True)
+                # Always route the final flush: the tool-call parser may hold
+                # state even when the detokenizer had nothing buffered.
+                for kind, piece in self._route(out, final=True):
+                    yield kind, piece
         except asyncio.CancelledError:
             cancelled = True
             cancel.set()
@@ -695,12 +1240,15 @@ class GenerationStream:
             cancel.set()
             STATE.active_cancels.discard(cancel)
             STATE.inflight -= 1
-            if not acquired and STATE.waiting > 0:
-                STATE.waiting -= 1
             if cancelled:
                 STATE.cancelled += 1
+            # Record the session first, then release the grant: the release
+            # re-plans queued waiters against the updated session table.
             self._finish(res, cancelled)
-            STATE.active_keys.discard(self.session_key)
+            if grant is not None:
+                gate.release(grant)
+            elif STATE.waiting > 0:
+                STATE.waiting -= 1
 
     def _route(self, text: str, final: bool = False) -> list[tuple[str, Any]]:
         """Split ``text`` into typed deltas and accumulate the two streams.
@@ -787,6 +1335,8 @@ class GenerationStream:
             "kind": self.kind,
             "model": STATE.model_id,
             "user_id": self.session_key,
+            "user_base": self.user_base,
+            "session_slot": _slot_name(self.user_base, self.session_key),
             "session": res.session if res is not None else None,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion,
@@ -827,6 +1377,13 @@ class GenerationStream:
             "repetition_penalty": self.repetition_penalty,
             "seed": self.seed,
             "max_tokens": self.max_tokens,
+            # Reservation computed at arrival (OPT-SERVE-02): the session's
+            # post-turn bound, its bucket footprint, what it adds to the pool
+            # beyond a reused slot, and whether it bound to an existing slot.
+            "reservation_tokens": self.reservation.post_turn_tokens,
+            "reservation_bytes": self.reservation.bytes,
+            "reservation_marginal_bytes": self.reservation.marginal_bytes,
+            "reused_slot": self.reservation.reused_slot,
             "token_ids": list(res.token_ids) if res is not None else [],
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
@@ -839,6 +1396,8 @@ class GenerationStream:
                 info = SessionInfo(handle=res.session)
                 STATE.sessions[self.session_key] = info
             info.hist_len = hist_len
+            info.head_len = min(len(self.prompt_ids), _SESS_HEAD_TOKENS)
+            info.head_fp = _head_fp(self.prompt_ids, info.head_len)
             info.last_used = time.monotonic()
             info.swaps += 1 if res.swap else 0
             self.meta["session_hist_tokens"] = hist_len
@@ -846,15 +1405,17 @@ class GenerationStream:
         STATE.served += 1
         METRICS.write(self.meta)
         if finish == "error":
-            log.error("req %s %s user=%s FAILED in engine: %s",
-                      self.rid, self.kind, self.session_key, engine_error)
+            log.error("req %s %s user=%s slot=%s FAILED in engine: %s",
+                      self.rid, self.kind, self.user_base,
+                      _slot_name(self.user_base, self.session_key), engine_error)
         log.info(
-            "req %s %s user=%s prompt=%d gen=%d finish=%s ttft=%.1fms "
+            "req %s %s user=%s slot=%s prompt=%d gen=%d finish=%s ttft=%.1fms "
             "cache=%d delta=%d swap=%.1fms rounds=%d tok/round=%.2f "
             "round_p50=%.2fms per-token=%.2fms decode=%.1ftok/s wall=%.0fms",
             self.rid,
             self.kind,
-            self.session_key,
+            self.user_base,
+            _slot_name(self.user_base, self.session_key),
             prompt_tokens,
             completion,
             finish,
@@ -918,9 +1479,11 @@ def _load() -> None:
     log.info("loading engine (max_ctx=%d)", max_ctx)
     STATE.engine = SonivaEngine(model_dir, max_ctx=max_ctx, lib_path=lib)
     STATE.sem = asyncio.Semaphore(STATE.max_concurrent)
+    STATE.admission = AdmissionGate(STATE.max_concurrent)
+    STATE.reserved_bytes = 0
     log.info(
         "session policy: max_sessions=%d max_queue=%d max_concurrent=%d "
-        "kv_pool=%.1f GiB sessions=%s",
+        "kv_pool=%.1f GiB sessions=%s admission=reservation-first",
         STATE.max_sessions,
         STATE.max_queue,
         STATE.max_concurrent,
@@ -942,7 +1505,24 @@ async def lifespan(app: FastAPI):
         log.info("engine closed in %.1fs", time.perf_counter() - t0)
 
 
-app = FastAPI(title="soniva-infer", version="0.2.4", lifespan=lifespan)
+app = FastAPI(title="soniva-infer", version="0.2.5", lifespan=lifespan)
+
+
+@app.exception_handler(AdmissionRefused)
+async def _admission_refused_handler(_request: Request, exc: AdmissionRefused) -> JSONResponse:
+    """Admission refusal in the OpenAI error shape (400 over-ctx, 503 over-pool)."""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": {
+                "message": exc.message,
+                "type": exc.err_type,
+                "code": exc.code,
+                "param": None,
+            }
+        },
+        headers=getattr(exc, "headers", None),
+    )
 
 
 @app.exception_handler(EngineFailure)
@@ -1010,12 +1590,14 @@ async def health() -> dict:
         "served": STATE.served,
         "cancelled": STATE.cancelled,
         "rejected": STATE.rejected,
+        "refused": STATE.refused,
         "evicted": STATE.evicted,
         "errored": STATE.errored,
         "sessions": {
             "count": len(STATE.sessions),
             "max": STATE.max_sessions,
             "host_bytes": sess_host,
+            "reserved_bytes": STATE.reserved_bytes,
             "host_budget_bytes": STATE.host_budget_bytes,
             "max_queue": STATE.max_queue,
             "users": sorted(STATE.sessions)[:32],
@@ -1129,6 +1711,11 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
     stop = _norm_stop(body.stop)
     seed = _seed(body)
 
+    user_base, session_key = _session_scope(
+        request, body, prompt_ids, messages, body.tools
+    )
+    reservation = _reserve_for(prompt_ids, max_tokens, session_key)
+
     gen = GenerationStream(
         request,
         prompt_ids,
@@ -1141,11 +1728,13 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         stop=stop,
         ignore_eos=body.ignore_eos,
         kind="chat",
-        session_key=_user_key(request, body),
+        session_key=session_key,
+        user_base=user_base,
         split_reasoning=split_reasoning,
         start_in_think=start_in_think,
         tool_calls=parse_tools,
         tool_schemas=build_parameter_schemas(body.tools) if parse_tools else None,
+        reservation=reservation,
     )
 
     if not body.stream:
@@ -1251,6 +1840,9 @@ async def completions(body: CompletionRequest, request: Request):
     stop = _norm_stop(body.stop)
     seed = _seed(body)
 
+    user_base, session_key = _session_scope(request, body, prompt_ids)
+    reservation = _reserve_for(prompt_ids, max_tokens, session_key)
+
     gen = GenerationStream(
         request,
         prompt_ids,
@@ -1263,8 +1855,10 @@ async def completions(body: CompletionRequest, request: Request):
         stop=stop,
         ignore_eos=body.ignore_eos,
         kind="completion",
-        session_key=_user_key(request, body),
+        session_key=session_key,
+        user_base=user_base,
         split_reasoning=False,  # raw completions keep the text verbatim
+        reservation=reservation,
     )
 
     if not body.stream:

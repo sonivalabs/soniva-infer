@@ -442,11 +442,13 @@ class SonivaEngine:
         if rc != 0:
             raise EngineError(f"soniva_prefill_begin rc={rc} (n={len(job.ids)})")
         job.res.reused_tokens = int(reused.value)
-        job.prefilled_abs = int(prefilled.value)
-        if job.prefilled_abs >= len(job.ids):
-            # identical prompt: the session is already at this position
+        state, prefilled_abs, delta = _prefill_state(
+            int(reused.value), int(prefilled.value), len(job.ids)
+        )
+        job.prefilled_abs = prefilled_abs
+        if state == "decode":
             job.res.t_prefill_end = time.perf_counter()
-            job.res.prefill_delta_tokens = 0
+            job.res.prefill_delta_tokens = delta
             job.state = "decode"
         else:
             job.state = "prefill"
@@ -777,6 +779,20 @@ class SonivaEngine:
                 (acc[1] + 2 * acc[2] + 3 * acc[3]) / rounds
             ) if rounds else 0.0,
         }
+
+
+def _prefill_state(reused: int, prefilled: int, n: int) -> tuple[str, int, int]:
+    """Classify ``soniva_prefill_begin``'s answer: (state, prefilled_abs, delta).
+
+    A prompt identical to the session's stored history comes back as
+    ``reused == n`` with ``prefilled == 0`` and no resumable run created: a
+    slice on it would answer SONIVA_E_NO_PREFILL (rc=-4), so the job must go
+    straight to decode.  The same holds when the library reports the prompt
+    fully prefilled (``prefilled >= n``).
+    """
+    if reused >= n or prefilled >= n:
+        return "decode", n, 0
+    return "prefill", int(prefilled), 0
 
 
 def load_sampling(
