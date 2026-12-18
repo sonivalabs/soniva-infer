@@ -77,7 +77,7 @@ import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, AsyncIterator, Optional
+from typing import Any, AsyncGenerator, AsyncIterator, Callable, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -856,6 +856,7 @@ class _Waiter:
     reservation: Reservation
     session_key: str
     future: Any = None
+    grant: Any = None
 
 
 @dataclass
@@ -896,11 +897,22 @@ class AdmissionGate:
         """Session keys of queued waiters (their admission grant is pending)."""
         return {w.session_key for w in self._waiters}
 
-    async def acquire(self, reservation: Reservation, session_key: str) -> Grant:
+    async def acquire(
+        self,
+        reservation: Reservation,
+        session_key: str,
+        *,
+        on_waiter: Optional[Callable[[_Waiter], None]] = None,
+    ) -> Grant:
         """Wait for a FIFO admission grant for `reservation`.
 
         A reservation larger than the whole pool can never fit: refuse it here
         (503) without queueing, so it never blocks or evicts anything.
+
+        ``on_waiter`` is called once the waiter is enqueued (before the first
+        pump).  The serving layer uses it to attach a disconnect watcher that
+        can cancel a queued waiter's future immediately, instead of leaving a
+        dead client at the FIFO head until the request is admitted.
         """
         if reservation.bytes > STATE.host_budget_bytes:
             STATE.refused += 1
@@ -908,6 +920,8 @@ class AdmissionGate:
         loop = asyncio.get_running_loop()
         waiter = _Waiter(reservation, session_key, loop.create_future())
         self._waiters.append(waiter)
+        if on_waiter is not None:
+            on_waiter(waiter)
         self._pump()
         try:
             return await waiter.future
@@ -915,19 +929,38 @@ class AdmissionGate:
             if waiter in self._waiters:
                 self._waiters.remove(waiter)
                 self._pump()
-            elif waiter.future.done() and not waiter.future.cancelled():
-                # Granted in the same loop tick the waiter was cancelled: give
-                # the slot back instead of leaking a concurrency seat.
-                try:
-                    self.release(waiter.future.result())
-                except Exception:
-                    pass
+            else:
+                # Granted in the same loop tick the waiter was cancelled, or
+                # the waiter was cancelled after _pump skipped its future:
+                # release any grant that was created instead of leaking it.
+                grant = waiter.grant
+                if (
+                    grant is None
+                    and waiter.future is not None
+                    and waiter.future.done()
+                    and not waiter.future.cancelled()
+                ):
+                    try:
+                        grant = waiter.future.result()
+                    except Exception:
+                        grant = None
+                if grant is not None:
+                    try:
+                        self.release(grant)
+                    except Exception:
+                        pass
             raise
 
     def _pump(self) -> None:
         """Admit waiters strictly in arrival order while slots are free."""
         while self._waiters and self.active < self.max_concurrent:
             w = self._waiters[0]
+            # A cancelled waiter (or any waiter whose future is already done)
+            # must be dropped before it can create a ghost grant that pins
+            # active_keys and reserved_bytes.
+            if w.future is None or w.future.done():
+                self._waiters.popleft()
+                continue
             if w.session_key in STATE.active_keys:
                 # One request per engine session at a time: a session's KV and
                 # decoder state are shared, so a second job on the same slot
@@ -952,12 +985,17 @@ class AdmissionGate:
                     info.evicting = True
                     victims.append((k, info))
             grant = Grant(w.reservation, w.session_key, victims, gate=self)
+            w.grant = grant
             self.active += 1
             self._grants.append(grant)
             STATE.reserved_bytes += w.reservation.marginal_bytes
             STATE.active_keys.add(w.session_key)
             if not w.future.done():
                 w.future.set_result(grant)
+            else:
+                # Same-tick cancel raced the grant: hand the seat back rather
+                # than leaving active_keys/reserved_bytes pinned.
+                self.release(grant)
 
     def release(self, grant: Grant) -> None:
         """Give the concurrency slot back and let the next waiter be evaluated."""
@@ -1263,13 +1301,34 @@ class GenerationStream:
             except Exception:
                 log.exception("engine.cancel on disconnect raised")
 
+        waiter_box: dict[str, Any] = {"waiter": None}
+        disconnected = asyncio.Event()
+
+        def remember_waiter(waiter: Any) -> None:
+            """Attach the request's gate waiter so the watcher can abort it."""
+            waiter_box["waiter"] = waiter
+            if (
+                disconnected.is_set()
+                and waiter.future is not None
+                and not waiter.future.done()
+            ):
+                waiter.future.cancel()
+
         async def watch_disconnect() -> None:
-            """Poll the socket so a mid-stream close cancels within ~50 ms."""
+            """Poll the socket so a queued or mid-stream close stops within ~50 ms."""
             try:
                 while True:
                     await asyncio.sleep(0.05)
                     if await self.request.is_disconnected():
+                        disconnected.set()
                         abort_engine()
+                        waiter = waiter_box.get("waiter")
+                        if (
+                            waiter is not None
+                            and waiter.future is not None
+                            and not waiter.future.done()
+                        ):
+                            waiter.future.cancel()
                         loop.call_soon_threadsafe(q.put_nowait, ("disconnect", None))
                         return
             except asyncio.CancelledError:
@@ -1342,7 +1401,24 @@ class GenerationStream:
         watcher: Optional[asyncio.Task] = None
         t_admit = time.perf_counter()
         try:
-            grant = await gate.acquire(self.reservation, self.session_key)
+            # Start the disconnect watcher before waiting at the admission gate:
+            # a client that leaves while queued must be removed from the FIFO
+            # head immediately, not after it is admitted.
+            watcher = asyncio.create_task(watch_disconnect())
+            try:
+                grant = await gate.acquire(
+                    self.reservation,
+                    self.session_key,
+                    on_waiter=remember_waiter,
+                )
+            except asyncio.CancelledError:
+                if disconnected.is_set():
+                    # The watcher cancelled the queued waiter's future; this is
+                    # a client cancellation, not cancellation of the handler task.
+                    cancelled = True
+                    abort_engine()
+                    return
+                raise
             queue_wait_ms = (time.perf_counter() - t_admit) * 1e3
             STATE.waiting -= 1
             if grant.victims:
@@ -1354,7 +1430,6 @@ class GenerationStream:
             if await self.request.is_disconnected():
                 cancelled = True
                 return
-            watcher = asyncio.create_task(watch_disconnect())
             fut = engine.generate(
                 self.prompt_ids,
                 max_tokens=self.max_tokens,
@@ -1703,7 +1778,7 @@ async def lifespan(app: FastAPI):
             log.info("engine closed in %.1fs", time.perf_counter() - t0)
 
 
-app = FastAPI(title="soniva-infer", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="soniva-infer", version="0.3.1", lifespan=lifespan)
 
 
 @app.exception_handler(AdmissionRefused)

@@ -1,4 +1,5 @@
-"""Lifecycle tests for v0.2.6: idle-TTL session sweeper and disconnect cancellation.
+"""Lifecycle tests: idle-TTL session sweeper, disconnect cancellation, and the
+v0.3.1 AdmissionGate cancellation-race regressions.
 
 Runs without a GPU or a checkpoint:
 
@@ -8,13 +9,16 @@ Covers:
 1. the idle-TTL sweeper evicts expired idle sessions, frees host/pool bytes,
    increments ``swept`` and leaves hot, in-flight, pending-grant and
    already-evicting sessions alone (plus engine orphans from cancelled turns);
-2. ``SONIVA_SESSION_IDLE_TTL_S=0`` disables sweeping and reports 0 in /health;
+2. ``SONIVA_SESSION_IDLE_TTL_S=0`` disables sweeping;
 3. a client disconnect mid-stream and while queued at the AdmissionGate or
    cancelled mid-generation aborts the job, increments ``cancelled``, and
    returns ``inflight`` / ``active_jobs`` / ``reserved_bytes`` to 0;
 4. the binding's decode loop stops a cancelled job (the library's cooperative
    cancel only reaches prefill) and ``cancel_job`` raises the library flag only
-   when the cancelled request is the sole in-flight prefill.
+   when the cancelled request is the sole in-flight prefill;
+5. a waiter cancelled in the same event-loop tick that ``release()`` pumps it
+   never creates a ghost grant, and a client disconnect at the FIFO head leaves
+   the queue without pinning ``active_keys`` or ``reserved_bytes``.
 """
 
 from __future__ import annotations
@@ -587,6 +591,131 @@ class DisconnectCancellationTest(unittest.TestCase):
                     self.assertEqual(server.STATE.reserved_bytes, 0)
                     self.assertEqual(server.STATE.admission.active, 0)
                     self.assertEqual(server.STATE.active_keys, set())
+
+            asyncio.run(go())
+
+
+# ------------------------------------------- admission cancellation race
+class AdmissionCancellationRaceTest(unittest.TestCase):
+    """v0.3.1: a cancelled waiter must never create a ghost admission grant."""
+
+    def test_cancel_queued_waiter_same_tick_as_release_does_not_leak_grant(self):
+        engine = _SlowEngine()
+        with _Harness(engine, max_concurrent=1) as _h:
+            async def go():
+                gate = server.STATE.admission
+                self.assertIsInstance(gate, server.AdmissionGate)
+                holder = await gate.acquire(
+                    server._reservation(100, 1), "user:holder#r0"
+                )
+                holder_bytes = holder.reservation.marginal_bytes
+                self.assertEqual(server.STATE.reserved_bytes, holder_bytes)
+
+                key = "user:u#rrace0000000"
+                gen = _make_stream(_FakeRequest(), session_key=key)
+                agen = gen.__aiter__()
+                task = asyncio.create_task(agen.__anext__())
+                for _ in range(100):
+                    await asyncio.sleep(0.01)
+                    if gate.waiting():
+                        break
+                self.assertEqual(gate.waiting(), 1)
+                self.assertIn(key, gate.pending_keys())
+                self.assertEqual(server.STATE.inflight, 1)
+                self.assertEqual(server.STATE.waiting, 1)
+
+                # Exact same event-loop tick: cancelling the request cancels
+                # the queued waiter's future, then release() pumps the queue
+                # while that future is already done/cancelled.
+                task.cancel()
+                gate.release(holder)
+
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                for _ in range(5):
+                    await asyncio.sleep(0)
+
+                self.assertEqual(server.STATE.reserved_bytes, 0)
+                self.assertEqual(server.STATE.inflight, 0)
+                self.assertEqual(server.STATE.waiting, 0)
+                self.assertEqual(gate.active, 0)
+                self.assertEqual(gate.waiting(), 0)
+                self.assertEqual(gate.pending_keys(), set())
+                self.assertEqual(server.STATE.active_keys, set())
+                self.assertEqual(server.STATE.active_cancels, set())
+                self.assertEqual(server.STATE.cancelled, 1)
+                self.assertEqual(engine.calls, [])
+
+                # The same key must now be admitted immediately, not blocked
+                # behind a leaked active_keys entry.
+                gen2 = _make_stream(_FakeRequest(), session_key=key)
+                agen2 = gen2.__aiter__()
+                task2 = asyncio.create_task(agen2.__anext__())
+                for _ in range(100):
+                    await asyncio.sleep(0.01)
+                    if key in engine.jobs:
+                        break
+                self.assertIn(key, engine.jobs)
+                self.assertEqual(server.STATE.inflight, 1)
+                self.assertEqual(server.STATE.reserved_bytes,
+                                 gen2.reservation.marginal_bytes)
+                self.assertIn(key, server.STATE.active_keys)
+                engine.emit(key, 65)  # 'a'
+                first = await asyncio.wait_for(task2, 1.0)
+                self.assertEqual(first, ("content", "a"))
+                await agen2.aclose()
+                self.assertEqual(server.STATE.inflight, 0)
+                self.assertEqual(server.STATE.reserved_bytes, 0)
+                self.assertEqual(server.STATE.active_keys, set())
+
+            asyncio.run(go())
+
+
+class QueuedDisconnectTest(unittest.TestCase):
+    def test_client_disconnect_at_fifo_head_is_evicted_from_queue(self):
+        engine = _SlowEngine()
+        with _Harness(engine, max_concurrent=1) as _h:
+            async def go():
+                gate = server.STATE.admission
+                self.assertIsInstance(gate, server.AdmissionGate)
+                holder = await gate.acquire(
+                    server._reservation(100, 1), "user:holder#r0"
+                )
+                holder_bytes = holder.reservation.marginal_bytes
+
+                req = _FakeRequest()
+                key = "user:u#rqueuedisc000"
+                gen = _make_stream(req, session_key=key)
+                agen = gen.__aiter__()
+                task = asyncio.create_task(agen.__anext__())
+                for _ in range(100):
+                    await asyncio.sleep(0.01)
+                    if gate.waiting():
+                        break
+                self.assertEqual(gate.waiting(), 1)
+                self.assertEqual(server.STATE.inflight, 1)
+                self.assertEqual(server.STATE.waiting, 1)
+
+                req.disconnected = True  # the watcher notices within ~50 ms
+                with self.assertRaises(StopAsyncIteration):
+                    await asyncio.wait_for(task, 2.0)
+                for _ in range(5):
+                    await asyncio.sleep(0)
+
+                self.assertEqual(gate.waiting(), 0)
+                self.assertEqual(gate.pending_keys(), set())
+                self.assertEqual(gate.active, 1, "the holder keeps its seat")
+                self.assertEqual(server.STATE.inflight, 0)
+                self.assertEqual(server.STATE.waiting, 0)
+                self.assertEqual(server.STATE.reserved_bytes, holder_bytes)
+                self.assertEqual(server.STATE.active_keys, {"user:holder#r0"})
+                self.assertEqual(server.STATE.cancelled, 1)
+                self.assertEqual(engine.calls, [])
+
+                gate.release(holder)
+                self.assertEqual(server.STATE.reserved_bytes, 0)
+                self.assertEqual(gate.active, 0)
+                self.assertEqual(server.STATE.active_keys, set())
 
             asyncio.run(go())
 

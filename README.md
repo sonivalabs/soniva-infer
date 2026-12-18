@@ -1,4 +1,4 @@
-# soniva-infer v0.3.0
+# soniva-infer v0.3.1
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
@@ -11,6 +11,24 @@ v0.2.2 fixes the greedy token-id defect found in 0.2.1: every cross-rank argmax 
 now adds the vocab-shard offset `rank × VOCAB_L`, so greedy decode emits correct global
 token ids and reaches EOS. Everything here is measured on a real 4× R9700 node; numbers
 carry the experiment ledger they came from, and anything not yet verified is labelled.
+
+### What changed in 0.3.1
+
+- **`AdmissionGate` cancellation-race fix (Python only, no engine change).**
+  Two paths could leave a ghost admission grant held after a client abandoned a
+  request while queued: a waiter whose future was already cancelled could still be
+  popped and granted (pinning `STATE.active_keys` and `STATE.reserved_bytes`), and
+  a client disconnect was only noticed after admission, leaving the dead waiter at
+  the FIFO head. `_pump()` now drops any waiter whose future is done/cancelled
+  before planning eviction or touching accounting; `acquire()` releases any grant
+  created in the same-tick cancellation race; and the serving layer starts the
+  disconnect watcher before `gate.acquire(...)`, canceling the queued waiter's
+  future immediately when the client leaves. A leaked grant on session key
+  `...re20842aadfe4` was the root cause of the 2026-12-17 long-context hang.
+- **Tests: `tests/test_lifecycle.py`** adds 2 regressions (same-tick
+  cancel/release race and FIFO-head disconnect) → **193/193**.
+- Version strings, `pyproject.toml` and the FastAPI app report `0.3.1`.
+  `libsoniva_infer.so` is untouched (`1305c71e0b02473b10b8f707e911e435`).
 
 ### What changed in 0.3.0
 
@@ -378,7 +396,7 @@ Two things to know:
 
 ```bash
 # build the image (compiles libsoniva_infer.so for gfx1201; no GPU needed to build)
-docker build -t soniva-infer:0.3.0 .
+docker build -t soniva-infer:0.3.1 .
 
 # run — mount the checkpoint at /models and pass through the GPUs.
 # Device passthrough only: never use --privileged (it grants the container the
@@ -389,7 +407,7 @@ docker run --rm -it \
   -e SONIVA_API_KEY="${SONIVA_API_KEY:-}" \
   -p 127.0.0.1:8000:8000 \
   -v /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4:/models \
-  soniva-infer:0.3.0
+  soniva-infer:0.3.1
 ```
 
 The container binds `0.0.0.0` internally (so `-p` can reach it); the publish
@@ -532,7 +550,7 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   runtime venv: pip/setuptools are upgraded at build time and `tokenizers` is
   installed without its unused `huggingface-hub` dependency (whose `filelock`
   pin has advisories with no Python-3.10 fix). Re-run it with
-  `docker run --rm --entrypoint bash soniva-infer:0.3.0 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
+  `docker run --rm --entrypoint bash soniva-infer:0.3.1 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
 - **Residual risk.** The image runs as root inside the container (ROCm device
   access), and there is no per-request rate limit or request-size cap. Treat it
   as a single-tenant server behind a proxy.
