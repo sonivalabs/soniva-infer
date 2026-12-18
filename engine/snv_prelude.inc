@@ -302,6 +302,9 @@ static void *g_kvt[TP][64];
 static int g_nkvt = 0;
 static int g_hot = -1;                       // session in the working set
 static std::atomic<bool> g_cancel_req{false};
+// Shared S/P score-buffer ownership flag (Sprint A): only one prefill chunk may
+// be in flight on the one shared score buffer at a time.
+static std::atomic<bool> g_score_busy{false};
 
 // Pinned host allocation (hipHostMalloc) with a pageable malloc fallback. Pinned
 // matters: hipMemcpyAsync to pageable memory degrades to a blocking copy, which

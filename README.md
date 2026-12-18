@@ -1,4 +1,4 @@
-# soniva-infer v0.3.1
+# soniva-infer v0.3.2
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
@@ -11,6 +11,53 @@ v0.2.2 fixes the greedy token-id defect found in 0.2.1: every cross-rank argmax 
 now adds the vocab-shard offset `rank × VOCAB_L`, so greedy decode emits correct global
 token ids and reaches EOS. Everything here is measured on a real 4× R9700 node; numbers
 carry the experiment ledger they came from, and anything not yet verified is labelled.
+
+### What changed in 0.3.2
+
+- **Queued-TTFT bounds.** `SONIVA_QUEUE_TIMEOUT_S` (default `180` s; `0`
+  disables) caps how long a request may wait at the admission gate: a waiter
+  that cannot be admitted in time is removed from the FIFO cleanly — the next
+  waiter becomes the head, so strict FIFO is preserved and no later arrival
+  jumps — and the client receives an OpenAI-format **HTTP 503 `queue_timeout`**
+  with `Retry-After`. A live VRAM-floor guard (`SONIVA_VRAM_FLOOR_GB`, default
+  `1.0` GiB/card; `0` disables) reads amdgpu sysfs free VRAM per card and
+  refuses **HTTP 503 `insufficient_vram`** before prefill when free VRAM is
+  below the floor plus this prompt's transient score scratch plus the per-rank
+  marginal session reservation (checked at arrival and again after queue
+  admission).
+- **Interruptible prefill on disconnect.** `prun_step` consumes the engine
+  cancel flag at each chunk boundary (`exchange(false)`), so a client that
+  disconnects mid-prefill aborts at the next chunk, drops the resumable run,
+  resets the partial KV/GDN state and reports the partial prefilled count.
+  The serving layer's auth middleware is now a pure-ASGI `_AuthMiddleware`
+  instead of Starlette `BaseHTTPMiddleware`: the decorator wrapped the ASGI
+  `receive` channel so `request.is_disconnected()` always returned False and
+  the 50 ms disconnect watcher never fired in production (a 70,012-token
+  prefill ran 220.9 s to completion after the client socket closed at 2.0 s).
+  With the pure-ASGI middleware the same prompt is cancelled 0.25 s after the
+  socket closes and GPU power drops from 146 W to idle in 0.506 s.
+- **Hang-class hardening.** `AR_SPIN_LIMIT` expiry is no longer silent: the
+  cross-rank AllReduce kernels increment `g_ar_fail` on spin-limit expiry, and
+  the host checks it after every prefill chunk and after any decode round
+  slower than 50 ms, aborting that single request with the new ABI code
+  **`SONIVA_E_AR_TIMEOUT` (`rc = -10`)** and resetting its sequence state
+  instead of continuing with a partial sum or wedging a rank. A `g_score_busy`
+  guard rejects overlapping prefill chunks on the shared S/P score buffer and
+  validates the row stride before each chunk; `score_release()` refuses to free
+  or reset the transient score buffer while a suspended run still owns it.
+- **Telemetry.** `/health` gains `queue_timeout_s`, `queue_wait_ms`
+  (`last` / `max` / `n`), `refused_reasons`, and
+  `vram` (`free_bytes` / `floor_bytes` / `score_cache_tokens`); every request
+  journal line carries `queue=%.0fms`, admission refusals log a structured
+  `admission refused: code=…` warning, and admission-time refusals no longer
+  run turn metrics or bump `errored`.
+- **Tests:** `tests/test_sprint_a.py` adds 13 tests (FIFO queue-timeout,
+  VRAM-floor refusal, mid-prefill disconnect abort with clean `/health`,
+  binding prefill abort, AR_SPIN_LIMIT propagation, pure-ASGI middleware
+  regression) → **206/206** on the reference node (193 + 13).
+- Version strings, `pyproject.toml` and the FastAPI app report `0.3.2`.
+  Library md5 `fca133e9…` (guarded build; generated source `ad8a535e…`,
+  locked engine source `14538a1d…` untouched).
 
 ### What changed in 0.3.1
 
@@ -338,8 +385,9 @@ A background sweeper destroys any session left idle beyond `SONIVA_SESSION_IDLE_
 session with a request in flight or queued at admission is never swept, and the
 counters show up as `sessions.idle_ttl_s` / `sessions.swept` in `/health`. A client
 that disconnects (SSE close, aborted request) has its engine job stopped at the next
-decode round / prefill slice, its admission grant released immediately, and the turn
-counted under `cancelled`.
+decode round / prefill chunk, its admission grant released immediately, and the turn
+counted under `cancelled`; a request that cannot be admitted within
+`SONIVA_QUEUE_TIMEOUT_S` leaves the FIFO cleanly with HTTP 503 `queue_timeout`.
 
 On a request the server:
 
@@ -396,7 +444,7 @@ Two things to know:
 
 ```bash
 # build the image (compiles libsoniva_infer.so for gfx1201; no GPU needed to build)
-docker build -t soniva-infer:0.3.1 .
+docker build -t soniva-infer:0.3.2 .
 
 # run — mount the checkpoint at /models and pass through the GPUs.
 # Device passthrough only: never use --privileged (it grants the container the
@@ -407,7 +455,7 @@ docker run --rm -it \
   -e SONIVA_API_KEY="${SONIVA_API_KEY:-}" \
   -p 127.0.0.1:8000:8000 \
   -v /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4:/models \
-  soniva-infer:0.3.1
+  soniva-infer:0.3.2
 ```
 
 The container binds `0.0.0.0` internally (so `-p` can reach it); the publish
@@ -474,6 +522,8 @@ gates pass.
 | `SONIVA_SCORE_CACHE_TOKENS` | 16384 | resident attention score-buffer size (151 MB/card at 16384); longer prompts use a transient buffer shared by all live prefill runs and freed when they finish |
 | `SONIVA_SESSION_IDLE_TTL_S` | 1800 | seconds a session may sit idle before the background sweeper destroys it (VRAM KV + host RAM pool); `0` disables sweeping. Reported as `sessions.idle_ttl_s` in `/health` |
 | `SONIVA_SESSION_SWEEP_INTERVAL_S` | 60 | seconds between idle sweeps (minimum 1) |
+| `SONIVA_QUEUE_TIMEOUT_S` | 180 | seconds a request may wait at the admission gate before HTTP 503 `queue_timeout`; an expired waiter leaves the FIFO cleanly and the next waiter becomes head (`0` disables the cap) |
+| `SONIVA_VRAM_FLOOR_GB` | 1.0 | per-card free-VRAM floor for admission; below floor + prompt transient score scratch + per-rank marginal session reservation answers HTTP 503 `insufficient_vram` before prefill (`0` disables the check) |
 
 At 262144 the KV cache is 3.0 GiB/card plus up to 2.2 GiB of transient score
 buffers during a full-window prefill (~21 min), so set `SONIVA_TOKEN_TIMEOUT`
@@ -550,7 +600,7 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   runtime venv: pip/setuptools are upgraded at build time and `tokenizers` is
   installed without its unused `huggingface-hub` dependency (whose `filelock`
   pin has advisories with no Python-3.10 fix). Re-run it with
-  `docker run --rm --entrypoint bash soniva-infer:0.3.1 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
+  `docker run --rm --entrypoint bash soniva-infer:0.3.2 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
 - **Residual risk.** The image runs as root inside the container (ROCm device
   access), and there is no per-request rate limit or request-size cap. Treat it
   as a single-tenant server behind a proxy.
@@ -699,12 +749,18 @@ content with `finish_reason: "length"` — the call is not reported.
 - **Engine failures were masked as a clean stop until v0.2.1.** See *What changed in
   0.2.1*: an ABI exception now answers HTTP 500 with a sanitised body instead of
   HTTP 200 / `finish_reason: "stop"` / 0 tokens.
-- **Admission budgets a session, not VRAM.** The reservation is billed against the
-  `--kv-pool-gb × 4 ranks` session-pool budget (`--max-sessions` also applies); a
-  single session's largest bucket (262 144 tokens → 7.66 GB) is below the default
-  27.9 GB node budget, so the over-pool 503 only fires on a node configured with a
-  small pool relative to `--max-ctx`. The refusal is arithmetic, not a VRAM probe: the
-  transient prefill score buffer (up to ~2.2 GiB/card at 256K) is not part of it.
+- **Admission checks both the session budget and live VRAM since v0.3.2.** The
+  reservation is billed against the `--kv-pool-gb × 4 ranks` session-pool budget
+  (`--max-sessions` also applies); a single session's largest bucket (262 144
+  tokens → 7.66 GB) is below the default 27.9 GB node budget, so the over-pool
+  503 only fires on a node configured with a small pool relative to `--max-ctx`.
+  A second guard reads live free VRAM per card from amdgpu sysfs before prefill
+  and answers HTTP 503 `insufficient_vram` when free VRAM is below
+  `SONIVA_VRAM_FLOOR_GB` (default 1.0 GiB) plus the prompt's transient prefill
+  score buffer (up to ~2.2 GiB/card at 256K) plus the per-rank marginal session
+  reservation; a queued request that cannot be admitted within
+  `SONIVA_QUEUE_TIMEOUT_S` (default 180 s) leaves the FIFO cleanly with HTTP 503
+  `queue_timeout`.
 - **Long context costs quadratically in prefill.** At 262144 tokens prefill is
   4.94 ms/token (1274 s for 258002 tokens) against 2.94 ms/token at 64K, because the
   per-chunk score buffers are written and re-read (≈824 GB of traffic per rank). Decode
@@ -744,6 +800,25 @@ v0.1 failure mode. Measured: 8 in-flight requests cancelled, process exit in
 **7.0 s**, VRAM back to 59 MB/card 3 s later.
 
 ## Verification status
+
+**v0.3.2 (2026-12-17):** library md5 `fca133e9…` (sha256 `5036c24e…`,
+1 137 576 B; generated source `ad8a535e…`, locked engine source `14538a1d…`
+untouched). Guarded build PASS: +4096 B code-BO guard (text 377 744 → 381 840 B),
+345 dynsyms / 29 `soniva_*`; disassembly 67 736 instructions, 0 unknown/invalid,
+107/107 barrier pairs, 0 boundary violations; scratch-VRAM dry run 32/32, 0 fails.
+**206/206 tests** on the reference node (193 existing + 13 in
+`tests/test_sprint_a.py`), 179/179 on a controller without the library. Decode
+regression A/B (interleaved b1,c1,b2,c2; 10 rows/group/mode): greedy chat round
+p50 16.3376 → 16.3525 ms (ratio 1.0009, 95% CI [0.9983, 1.003]), sampled chat
+17.6049 → 17.3090 ms (0.9832 [0.9800, 0.9876]), sampled code 18.1115 → 17.6734 ms
+(0.9758 [0.9732, 0.9793]); greedy first token identical (`1206`). Live deploy on
+the reference node: `/health` 200, `NRestarts=0`, OpenAPI `info.version` `0.3.2`,
+`queue_timeout_s: 180.0`, `refused_reasons: {}`, `vram.floor_bytes: 1073741824`;
+library md5 unchanged `fca133e9…`; mid-prefill disconnect smoke (70,012-token
+prompt) → `/health` clean 0.25 s after close (`inflight=0`, `active_jobs=0`,
+`reserved_bytes=0`, `cancelled=1`), GPU power 146 W → idle 0.506 s; journal
+`prompt=70012 gen=0 finish=cancelled … wall=1871ms`. Ledger: internal lab repo,
+experiment `2026-12-17-soniva-infer-sprint-a`.
 
 **v0.3.0 (2026-12-17):** guarded library **`1305c71e…`** (sha256 `76d9defc…`,
 1 134 360 B; device `.text` `5a0f2514…` identical to the unguarded baseline, so no
@@ -845,7 +920,7 @@ Both response shapes carried `terminal` with
 `arguments: {"command": "git status --short"}`; the coercion case returned
 `{"command": "git status --short", "timeout": 30, "background": true}` with `int` and
 `bool` types; the truncated case returned the raw XML as content with no `tool_calls`.
-Ledger: `lab/experiments/2026-12-14-soniva-infer-tool-calls/`.
+Ledger: internal lab repo, experiment `2026-12-14-soniva-infer-tool-calls`.
 
 **Greedy gate, v0.2.2 vs v0.2.1 (same prompts, `temperature 0`, thinking off, 256 tokens,
 6 requests per arm):**

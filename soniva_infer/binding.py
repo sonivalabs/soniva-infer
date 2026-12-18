@@ -60,6 +60,7 @@ E_CANCELLED = -6
 E_NO_SESSION = -7
 E_TOO_MANY_SESSIONS = -8
 E_NOT_BOUND = -9
+E_AR_TIMEOUT = -10   # cross-rank AllReduce spin limit expired (request aborted)
 
 # soniva_session_stats() layout
 STAT_POS, STAT_HIST, STAT_KV_BYTES, STAT_FIXED_BYTES = 0, 1, 2, 3
@@ -464,14 +465,27 @@ class SonivaEngine:
         budget = 256 if exclusive else SLICE_TOK
         while True:
             if job.cancel is not None and job.cancel.is_set():
+                # Raise the library's cooperative flag immediately before THIS
+                # job's own slice.  The engine consumes and clears the flag at
+                # the next chunk boundary (prun_step), so even under concurrent
+                # prefills it can only cancel this run — never another session's
+                # slice — and no stale flag survives a completed chunk.
                 self._lib.soniva_cancel()
             rc = self._lib.soniva_prefill_slice(budget, ctypes.byref(done), ctypes.byref(pf))
             if rc == E_CANCELLED:
+                # Client disconnect mid-prefill: the engine aborted at the chunk
+                # boundary, dropped the resumable run and reset the session's
+                # partial KV/GDN state.  Record how far it got, finish now.
                 job.res.cancelled = True
                 job.res.prefill_delta_tokens = max(0, int(pf.value) - job.res.reused_tokens)
                 job.res.t_prefill_end = time.perf_counter()
                 self._finish(job)
                 return
+            if rc == E_AR_TIMEOUT:
+                raise EngineError(
+                    "soniva_prefill_slice rc=-10 (AR_SPIN_LIMIT expired: "
+                    "cross-rank AllReduce spin timeout)"
+                )
             if rc != 0:
                 raise EngineError(f"soniva_prefill_slice rc={rc}")
             job.prefilled_abs = int(pf.value)
@@ -509,6 +523,11 @@ class SonivaEngine:
         rc = self._lib.soniva_step(ctypes.byref(cfg), out, ctypes.byref(n_out))
         t1 = time.perf_counter()
         if rc != 0:
+            if rc == E_AR_TIMEOUT:
+                raise EngineError(
+                    f"soniva_step rc=-10 (round {job.rounds}: AR_SPIN_LIMIT expired, "
+                    "cross-rank AllReduce spin timeout)"
+                )
             raise EngineError(f"soniva_step rc={rc} (round {job.rounds})")
         n = int(n_out.value)
         job.rounds += 1

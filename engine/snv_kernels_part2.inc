@@ -240,7 +240,10 @@ __global__ void snv_ar_sum(__hip_bfloat16 *__restrict__ bf, float4 *const *peer_
   if (blockIdx.x != 0 && threadIdx.x == 0) {
     int spins = 0;
     while (__hip_atomic_load(go, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < epoch) {
-      if (++spins > AR_SPIN_LIMIT) break;
+      // A local block that never sees `go` must also surface a failure: the
+      // host reads g_ar_fail after the chunk and aborts the request (no silent
+      // continuation with a partially reduced buffer).
+      if (++spins > AR_SPIN_LIMIT) { atomicAdd(&g_ar_fail, 1); break; }
     }
   }
   __syncthreads();

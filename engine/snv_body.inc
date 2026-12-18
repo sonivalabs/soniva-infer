@@ -406,6 +406,46 @@
   float *g_S_tmp[TP] = {nullptr, nullptr, nullptr, nullptr};
   __hip_bfloat16 *g_P_tmp[TP] = {nullptr, nullptr, nullptr, nullptr};
 
+  // S/P buffer guard (Sprint A): every chunk writes the one shared score buffer
+  // (cb[d].S_cur/P_cur, stride cb[d].slen_cur).  The engine thread serialises
+  // ABI calls, but the guard makes overlapping prefill paths (a resumed run vs a
+  // second run vs the blocking prefill_chunk) impossible by construction: only
+  // one chunk may be in flight, and a run whose required stride exceeds the
+  // live stride is refused instead of silently writing past its row layout.
+  struct ScoreBusyGuard {
+    bool ok;
+    ScoreBusyGuard() : ok(!g_score_busy.exchange(true, std::memory_order_acq_rel)) {}
+    ~ScoreBusyGuard() { if (ok) g_score_busy.store(false, std::memory_order_release); }
+  };
+
+  // Cross-rank AllReduce failure surfacing (Sprint A).  AR_SPIN_LIMIT expiry
+  // used to be silent: the kernel broke out of the spin and the request kept
+  // going with a partially reduced buffer (and on a wedged rank, the node was
+  // left holding a stuck kernel).  The kernels now increment g_ar_fail on
+  // expiry; the host reads it after each prefill chunk and after any abnormally
+  // slow decode round, aborts the single request with SONIVA_E_AR_TIMEOUT and
+  // resets its sequence state.
+  auto ar_fail_total = [&]() -> int {
+    int total = 0;
+    for (int d = 0; d < TP; ++d) {
+      HIP_CHECK(hipSetDevice(d));
+      int v = 0;
+      HIP_CHECK(hipMemcpyFromSymbol(&v, g_ar_fail, sizeof(int)));
+      total += v;
+    }
+    HIP_CHECK(hipSetDevice(0));
+    return total;
+  };
+  auto ar_fail_clear = [&]() {
+    const int zero = 0;
+    for (int d = 0; d < TP; ++d) {
+      HIP_CHECK(hipSetDevice(d));
+      HIP_CHECK(hipMemcpyToSymbol(g_ar_fail, &zero, sizeof(int)));
+    }
+    HIP_CHECK(hipSetDevice(0));
+  };
+  const double AR_FAIL_SLOW_STEP_MS = 50.0;   // a normal round is 10-18 ms; an AR spin expiry adds ~0.5-0.8 s
+
   auto score_ensure = [&](int slen) {
     if (slen <= g_score_slen) return;
     for (int d = 0; d < TP; ++d) {
@@ -424,6 +464,7 @@
   };
 
   auto score_release = [&]() {
+    if (!g_runs.empty()) return;   // a suspended run still owns the transient buffer
     for (int d = 0; d < TP; ++d) {
       cb[d].S_cur = cb[d].S; cb[d].P_cur = cb[d].P; cb[d].slen_cur = SCORE_TOK;
     }
@@ -454,11 +495,27 @@
   // SNV_CMAX).  The AllReduce epoch is taken from the global counter, so it stays
   // strictly increasing even when runs interleave.
   auto prun_step = [&](int h, int budget) -> int {
+    // Consume the cooperative cancel flag at this chunk boundary: the binding
+    // raises it immediately before this run's own slice (or cancel_job does for
+    // a sole in-flight prefill), so consuming it here keeps concurrent runs from
+    // being cancelled by another request's flag and leaves no stale flag behind.
+    const bool cancel = g_cancel_req.exchange(false, std::memory_order_acq_rel);
     auto it = g_runs.find(h);
     if (it == g_runs.end()) return SONIVA_E_NO_PREFILL;
     PrefillRun &r = it->second;
+    if (cancel) return SONIVA_E_CANCELLED;
     if (r.base >= r.n) return 0;
-    if (g_cancel_req.load(std::memory_order_relaxed)) return SONIVA_E_CANCELLED;
+    ScoreBusyGuard sguard;
+    if (!sguard.ok) {
+      fprintf(stderr, "snv: overlapping prefill chunk on the shared S/P buffer rejected\n");
+      return SONIVA_E_INTERNAL;
+    }
+    for (int d = 0; d < TP; ++d) {
+      if (cb[d].slen_cur < r.slen || cb[d].S_cur == nullptr || cb[d].P_cur == nullptr) {
+        fprintf(stderr, "snv: S/P stride guard failed (run needs %d, live %d)\n", r.slen, cb[d].slen_cur);
+        return SONIVA_E_INTERNAL;
+      }
+    }
     const int C = std::min(std::min(SNV_CMAX, budget), r.n - r.base);
     const int base = r.base;
     const int epoch = g_snv_epoch + 1;
@@ -496,6 +553,17 @@
     for (int d = 0; d < TP; ++d) {
       HIP_CHECK(hipSetDevice(d));
       HIP_CHECK(hipStreamSynchronize(g_ar[d].stream));
+    }
+    // AR_SPIN_LIMIT fail-fast: a spin expiry in snv_ar_sum (or a peer rank's
+    // wait) increments g_ar_fail; the chunk's reduction is then incomplete, so
+    // abort the request instead of continuing with a corrupt sum.
+    {
+      const int arf = ar_fail_total();
+      if (arf > 0) {
+        ar_fail_clear();
+        fprintf(stderr, "AR_FAIL %d: prefill chunk aborted (h=%d base=%d C=%d)\n", arf, h, base, C);
+        return SONIVA_E_AR_TIMEOUT;
+      }
     }
     // cross-rank argmax of the last position
     HIP_CHECK(hipSetDevice(0));
@@ -536,6 +604,7 @@
       last = it->second.last;
     }
     if (rc == SONIVA_E_CANCELLED) g_rc = rc;
+    else if (rc != 0) g_rc = rc;
     prun_end(h);
     if (g_snvtime) {
       int arfail = 0;
@@ -1023,6 +1092,7 @@
     g_rc = 0;
     g_req_out_reused = 0; g_req_out_prefilled = 0; g_req_out_swapped = 0;
     g_req_out_done = 0;
+    const double req_t0 = now_ms();
     if (req == SONIVA_REQ_PREFILL) {
       g_cancel_req.store(false);
       if (nreq <= 0) { g_rc = SONIVA_E_INVALID_ARG; }
@@ -1034,7 +1104,7 @@
         g_last_mtp_base = -1;
         if (chunked && nreq > 1) g_pending_tok = g_prefill_chunk(rid.data(), nreq, 0);
         else g_pending_tok = g_prefill_token(rid.data(), nreq);
-        if (g_rc == SONIVA_E_CANCELLED) {
+        if (g_rc != 0) {
           reset_fn(); g_prefilled = false;
         } else {
           after_prefill();
@@ -1071,7 +1141,7 @@
           for (int i = lcp; i < nreq; ++i) hist[i] = rid[i];
           g_last_mtp_base = -1;
           g_pending_tok = g_prefill_chunk(rid.data(), nreq, lcp);
-          if (g_rc == SONIVA_E_CANCELLED) {
+          if (g_rc != 0) {
             reset_fn(); g_prefilled = false;
             g_sess[h].pos = -1; g_sess[h].pending = 0; g_sess[h].hist.clear();
           } else {
@@ -1089,7 +1159,7 @@
           hist.assign(rid.begin(), rid.end());
           g_last_mtp_base = -1;
           g_pending_tok = g_prefill_chunk(rid.data(), nreq, 0);
-          if (g_rc == SONIVA_E_CANCELLED) {
+          if (g_rc != 0) {
             reset_fn(); g_prefilled = false;
             g_sess[h].pos = -1; g_sess[h].pending = 0; g_sess[h].hist.clear();
           } else {
@@ -1149,7 +1219,12 @@
         g_rc = SONIVA_E_NO_PREFILL;
       } else {
         const int rc = prun_step(h, budget);
-        if (rc == SONIVA_E_CANCELLED) {
+        if (rc != 0) {
+          // Cancel or AR failure: abort this request at the chunk boundary,
+          // drop the resumable run and reset the partial KV/GDN state so the
+          // wasted prefill stops here instead of running to completion.
+          auto it2 = g_runs.find(h);
+          const int done_base = (it2 != g_runs.end()) ? it2->second.base : 0;
           prun_end(h);
           reset_fn();
           g_prefilled = false;
@@ -1157,13 +1232,17 @@
             g_sess[h].pos = -1; g_sess[h].pending = 0;
             g_sess[h].hist.clear(); g_sess[h].mid = false;
           }
-          g_req_out_prefilled = 0;
+          g_req_out_prefilled = done_base;
           g_req_out_done = 1;
-          g_rc = SONIVA_E_CANCELLED;
+          g_rc = rc;
+          if (rc == SONIVA_E_AR_TIMEOUT)
+            fprintf(stderr, "AR_FAIL: prefill aborted rc=%d (session %d, %d tokens completed)\n",
+                    rc, h, done_base);
         } else {
           it = g_runs.find(h);
           g_req_out_prefilled = it->second.base;
           if (it->second.base >= it->second.n) {
+            g_cancel_req.store(false, std::memory_order_release);  // no stale flag for the next run
             after_prefill();
             g_pending_tok = it->second.last;
             g_pos = it->second.n - 1;
@@ -1537,6 +1616,25 @@
     } else if (req == SONIVA_REQ_SHUTDOWN) {
       spec_launch_stop();
       break;
+    }
+    // AR_SPIN_LIMIT fail-fast on the decode path: a normal round is 10-18 ms,
+    // while one spin expiry adds ~0.5-0.8 s.  Only an abnormally slow round
+    // pays for the symbol read, so the hot path keeps its exact round time.
+    if (req == SONIVA_REQ_STEP && g_rc == 0 && (now_ms() - req_t0) > AR_FAIL_SLOW_STEP_MS) {
+      const int arf = ar_fail_total();
+      if (arf > 0) {
+        ar_fail_clear();
+        reset_fn();
+        g_prefilled = false;
+        if (g_hot >= 0 && g_hot < (int)g_sess.size() && g_sess[g_hot].used) {
+          g_sess[g_hot].pos = -1; g_sess[g_hot].pending = 0;
+          g_sess[g_hot].hist.clear(); g_sess[g_hot].mid = false;
+        }
+        g_out_n = 0;
+        g_rc = SONIVA_E_AR_TIMEOUT;
+        fprintf(stderr, "AR_FAIL %d in step: request aborted (round %.1f ms)\n",
+                arf, now_ms() - req_t0);
+      }
     }
     {
       std::lock_guard<std::mutex> lk2(g_mu);

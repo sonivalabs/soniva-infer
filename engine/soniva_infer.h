@@ -29,6 +29,10 @@ extern "C" {
 #define SONIVA_E_NO_SESSION (-7)     /* unknown / destroyed session handle */
 #define SONIVA_E_TOO_MANY_SESSIONS (-8) /* session table full */
 #define SONIVA_E_NOT_BOUND (-9)      /* session call without a bound session */
+#define SONIVA_E_AR_TIMEOUT (-10)    /* cross-rank AllReduce spin limit expired:
+                                       * the request was aborted and its state
+                                       * reset instead of continuing with a
+                                       * corrupt sum / wedging a rank */
 
 /* Sampling configuration. All-zero / temp==0 means greedy: the locked
  * device-side argmax path is used unchanged. */

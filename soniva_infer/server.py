@@ -63,6 +63,7 @@ Design (v0.2):
 from __future__ import annotations
 
 import asyncio
+import glob
 import hashlib
 import json
 import logging
@@ -95,11 +96,27 @@ from .toolcall import (
 
 log = logging.getLogger("soniva.server")
 
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except ValueError:
+        log.warning("invalid %s=%r; using %s", name, os.environ.get(name), default)
+        return default
+
+
 # A request is aborted if the engine emits no token for this long. It has to
 # cover the longest prefill the server can accept: at ~5 ms/token a full
 # 262144-token prompt needs ~1300 s, so the default only suits short contexts.
 # Set SONIVA_TOKEN_TIMEOUT to raise it (seconds).
 TOKEN_TIMEOUT = float(os.environ.get("SONIVA_TOKEN_TIMEOUT", "600"))
+
+# Queue-wait cap (Sprint A / backlog #2): a waiter that cannot be admitted
+# within this many seconds fails fast with an OpenAI-format HTTP 503
+# `queue_timeout` and leaves the FIFO cleanly, instead of an invisible
+# multi-minute wait (measured queue_wait_ms p90 279 s in v0.2a; the 2026-12-17
+# incident waited 15-19 min before the client gave up).  0 disables the cap.
+QUEUE_TIMEOUT_S = max(0.0, _env_float("SONIVA_QUEUE_TIMEOUT_S", 180.0))
 
 # Per-session VRAM cost, mirroring the library's pool layout (engine/snv_body.inc):
 # 26 KV tensors (24 target + the drafter's 2) at 260 B/token/rank (E4M3 payload +
@@ -130,6 +147,58 @@ def _est_session_bytes(hist_len: int) -> int:
     """
     cap = _session_bucket_tokens(hist_len)
     return _SESS_RANKS * (_SESS_KV_B_PER_TOKEN_PER_RANK * cap + _SESS_FIXED_B_PER_RANK)
+
+
+# Prefill transient score-buffer geometry (engine/snv_body.inc): the resident
+# S/P buffer is SONIVA_SCORE_CACHE_TOKENS tokens/rank (default 16384 = 151 MB/
+# rank); a longer prompt allocates a transient buffer of NQ_L*CPMAX*(4 B S +
+# 2 B P) = 6*256*6 = 9216 B per token per rank, freed when its prefill run ends.
+_SCORE_CACHE_DEFAULT = 16384
+_SCORE_BYTES_PER_TOKEN_PER_RANK = 6 * 256 * 6
+_SNV_CMAX = 256
+# Minimum live free VRAM per card required at admission.  0 disables the check.
+VRAM_FLOOR_BYTES = int(max(0.0, _env_float("SONIVA_VRAM_FLOOR_GB", 1.0)) * (1 << 30))
+
+
+def _score_cache_tokens(ctx: int) -> int:
+    tok = int(_env_float("SONIVA_SCORE_CACHE_TOKENS", float(_SCORE_CACHE_DEFAULT)))
+    return max(8192, min(int(ctx), tok))
+
+
+def _est_transient_score_bytes(prompt_tokens: int, ctx: int) -> int:
+    """Per-rank transient S/P allocation above the resident cap for this prompt."""
+    need = ((max(1, int(prompt_tokens)) + _SNV_CMAX - 1) // _SNV_CMAX) * _SNV_CMAX
+    return max(0, need - _score_cache_tokens(ctx)) * _SCORE_BYTES_PER_TOKEN_PER_RANK
+
+
+def _free_vram_bytes() -> Optional[int]:
+    """Minimum live free VRAM (bytes) across the AMD DRM cards, or None.
+
+    amdgpu exposes `mem_info_vram_total` / `mem_info_vram_used` (bytes) per card
+    in sysfs.  With TP=4 the binding bound is the *minimum* free across cards.
+    Returns None where the probe does not exist (controller, CI) — callers skip
+    the floor check there.
+    """
+    best: Optional[int] = None
+    for total_path in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_total")):
+        dev_dir = os.path.dirname(total_path)
+        # Only discrete AMD (amdgpu) GPUs: skip NVIDIA/virtio entries and the
+        # small (2 GiB) integrated APU VRAM region on a workstation host.
+        try:
+            with open(os.path.join(dev_dir, "vendor"), encoding="ascii") as f:
+                if f.read().strip().lower() != "0x1002":
+                    continue
+            with open(total_path, encoding="ascii") as f:
+                total = int(f.read().strip())
+            with open(os.path.join(dev_dir, "mem_info_vram_used"), encoding="ascii") as f:
+                used = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        if total < (4 << 30):
+            continue
+        free = max(0, total - used)
+        best = free if best is None else min(best, free)
+    return best
 
 
 @dataclass(frozen=True)
@@ -189,27 +258,6 @@ def _reservation(
     )
 
 
-def _check_reservation(reservation: Reservation) -> None:
-    """Refuse up front what can never fit — before any eviction or engine work.
-
-    400 when ``prompt + effective max_tokens`` exceeds ``ctx`` (the clamp in
-    :func:`_max_tokens` makes this an invariant guard), 503 when the session's
-    post-turn footprint is larger than the whole KV pool budget: no eviction
-    can make room for it, so it is refused before anything is destroyed.
-    """
-    ctx = _eng().ctx
-    if reservation.post_turn_tokens > ctx:
-        raise AdmissionRefused(
-            400,
-            f"prompt of {reservation.prompt_tokens} tokens + max_tokens "
-            f"{reservation.max_tokens} exceeds ctx={ctx}",
-            code="context_length_exceeded",
-        )
-    if reservation.bytes > STATE.host_budget_bytes:
-        STATE.refused += 1
-        raise _pool_refusal(reservation)
-
-
 def _reserve_for(prompt_ids: list[int], max_tokens: int, session_key: str) -> Reservation:
     """Compute the reservation at arrival and refuse it up front if it can never fit."""
     slot = STATE.sessions.get(session_key)
@@ -237,14 +285,6 @@ _SESS_SMALL_TOKENS = 4096   # a slot at or below this is a "tiny utility" slot
 # A slot used within this window is hot: eviction recycles cold slots first
 # within a size rank, so a hot thread is not torn down between its turns.
 HOT_WINDOW_S = float(os.environ.get("SONIVA_SESSION_HOT_S", "900"))
-
-
-def _env_float(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, str(default)))
-    except ValueError:
-        log.warning("invalid %s=%r; using %s", name, os.environ.get(name), default)
-        return default
 
 
 # Idle-TTL session sweeper (v0.2.6): a background task destroys any session
@@ -301,6 +341,12 @@ class ServingState:
     # Bytes admitted requests will add to the pool beyond what STATE.sessions
     # already charges (their marginal reservations), released on completion.
     reserved_bytes: int = 0
+    # Admission refusal breakdown (code -> count) and queue-wait telemetry
+    # (last/max/n admitted waiters), mirrored on /health (Sprint A).
+    refused_reasons: dict = field(default_factory=dict)
+    queue_wait_ms_last: float = 0.0
+    queue_wait_ms_max: float = 0.0
+    queue_wait_n: int = 0
     admission: Optional[Any] = None
     stopping: bool = False
     drain_reason: str = ""
@@ -365,19 +411,105 @@ class AdmissionRefused(HTTPException):
         self.err_type = err_type
 
 
+def _note_refusal(code: str, message: str, **fields: Any) -> None:
+    """Count and log one admission refusal in the journal (and /health)."""
+    STATE.refused += 1
+    STATE.refused_reasons[code] = STATE.refused_reasons.get(code, 0) + 1
+    extra = " ".join(f"{k}={v}" for k, v in fields.items())
+    log.warning("admission refused: code=%s %s msg=%s", code, extra, message)
+
+
 def _pool_refusal(reservation: Reservation) -> AdmissionRefused:
     """HTTP 503: this reservation needs more than the whole KV pool budget."""
+    msg = (
+        f"request reservation of {reservation.post_turn_tokens} tokens "
+        f"({reservation.prompt_tokens} prompt + {reservation.max_tokens} max_tokens) "
+        f"needs {reservation.bytes / (1 << 30):.2f} GiB; the KV pool budget is "
+        f"{STATE.host_budget_bytes / (1 << 30):.2f} GiB"
+    )
+    _note_refusal(
+        "insufficient_kv_pool",
+        msg,
+        tokens=reservation.post_turn_tokens,
+        bytes=reservation.bytes,
+    )
     return AdmissionRefused(
         503,
-        (
-            f"request reservation of {reservation.post_turn_tokens} tokens "
-            f"({reservation.prompt_tokens} prompt + {reservation.max_tokens} max_tokens) "
-            f"needs {reservation.bytes / (1 << 30):.2f} GiB; the KV pool budget is "
-            f"{STATE.host_budget_bytes / (1 << 30):.2f} GiB"
-        ),
+        msg,
         code="insufficient_kv_pool",
         err_type="server_error",
     )
+
+
+def _vram_requirement(reservation: Reservation) -> tuple[int, int, int]:
+    """(required free bytes/card, transient score bytes, marginal session bytes)."""
+    ctx = _eng().ctx
+    transient = _est_transient_score_bytes(reservation.prompt_tokens, ctx)
+    per_rank_marginal = (reservation.marginal_bytes + _SESS_RANKS - 1) // _SESS_RANKS
+    need = VRAM_FLOOR_BYTES + transient + per_rank_marginal
+    return need, transient, per_rank_marginal
+
+
+def _check_vram_floor(reservation: Reservation) -> None:
+    """Refuse with HTTP 503 `insufficient_vram` if live free VRAM is below the floor.
+
+    The bound is the minimum free VRAM across the four TP ranks; required =
+    floor + this prompt's transient S/P buffer + the per-rank marginal session
+    reservation.  A refusal fires before the prefill touches the engine, so a
+    tight card returns a clean 503 instead of dying mid-prefill with an OOM that
+    takes all four ranks down.  Skipped when the sysfs probe is unavailable.
+    """
+    if VRAM_FLOOR_BYTES <= 0:
+        return
+    free = _free_vram_bytes()
+    if free is None:
+        return
+    need, transient, marginal = _vram_requirement(reservation)
+    if free < need:
+        msg = (
+            f"free GPU VRAM {free / (1 << 30):.2f} GiB/card is below the admission "
+            f"floor {need / (1 << 30):.2f} GiB/card (floor "
+            f"{VRAM_FLOOR_BYTES / (1 << 30):.2f} + prefill scratch "
+            f"{transient / (1 << 30):.2f} + session growth "
+            f"{marginal / (1 << 30):.2f}); retry shortly"
+        )
+        _note_refusal(
+            "insufficient_vram",
+            msg,
+            free_bytes=free,
+            need_bytes=need,
+            prompt_tokens=reservation.prompt_tokens,
+        )
+        raise AdmissionRefused(
+            503,
+            msg,
+            code="insufficient_vram",
+            err_type="server_error",
+            headers={"Retry-After": "5"},
+        )
+
+
+def _check_reservation(reservation: Reservation) -> None:
+    """Refuse up front what can never fit — before any eviction or engine work.
+
+    400 when ``prompt + effective max_tokens`` exceeds ``ctx`` (the clamp in
+    :func:`_max_tokens` makes this an invariant guard), 503 when the session's
+    post-turn footprint is larger than the whole KV pool budget: no eviction
+    can make room for it, so it is refused before anything is destroyed.
+    503 ``insufficient_vram`` when live free VRAM (minus the prompt's transient
+    score buffer and session growth) is below the admission floor.
+    """
+    ctx = _eng().ctx
+    if reservation.post_turn_tokens > ctx:
+        raise AdmissionRefused(
+            400,
+            f"prompt of {reservation.prompt_tokens} tokens + max_tokens "
+            f"{reservation.max_tokens} exceeds ctx={ctx}",
+            code="context_length_exceeded",
+        )
+    if reservation.bytes > STATE.host_budget_bytes:
+        raise _pool_refusal(reservation)
+    _check_vram_floor(reservation)
 
 
 class _Metrics:
@@ -857,6 +989,7 @@ class _Waiter:
     session_key: str
     future: Any = None
     grant: Any = None
+    t_enqueue: float = 0.0
 
 
 @dataclass
@@ -903,6 +1036,7 @@ class AdmissionGate:
         session_key: str,
         *,
         on_waiter: Optional[Callable[[_Waiter], None]] = None,
+        timeout_s: Optional[float] = None,
     ) -> Grant:
         """Wait for a FIFO admission grant for `reservation`.
 
@@ -913,43 +1047,87 @@ class AdmissionGate:
         pump).  The serving layer uses it to attach a disconnect watcher that
         can cancel a queued waiter's future immediately, instead of leaving a
         dead client at the FIFO head until the request is admitted.
+
+        ``timeout_s`` caps the wait (default ``QUEUE_TIMEOUT_S``; 0 disables).
+        A waiter that expires is removed from the FIFO cleanly — the next waiter
+        becomes the head, so strict FIFO is preserved for everyone still waiting
+        — and gets an HTTP 503 ``queue_timeout`` instead of an unbounded wait.
         """
         if reservation.bytes > STATE.host_budget_bytes:
-            STATE.refused += 1
             raise _pool_refusal(reservation)
+        timeout = QUEUE_TIMEOUT_S if timeout_s is None else max(0.0, float(timeout_s))
         loop = asyncio.get_running_loop()
-        waiter = _Waiter(reservation, session_key, loop.create_future())
+        t_enq = time.monotonic()
+        waiter = _Waiter(reservation, session_key, loop.create_future(), t_enqueue=t_enq)
         self._waiters.append(waiter)
         if on_waiter is not None:
             on_waiter(waiter)
         self._pump()
         try:
-            return await waiter.future
-        except asyncio.CancelledError:
-            if waiter in self._waiters:
-                self._waiters.remove(waiter)
-                self._pump()
+            if timeout > 0:
+                try:
+                    grant = await asyncio.wait_for(asyncio.shield(waiter.future), timeout)
+                except asyncio.TimeoutError:
+                    self._discard(waiter)
+                    waited = time.monotonic() - t_enq
+                    msg = (
+                        f"queue timeout: waited {waited:.1f}s for admission "
+                        f"(SONIVA_QUEUE_TIMEOUT_S={timeout:g}s); retry with backoff "
+                        "or a shorter prompt"
+                    )
+                    _note_refusal(
+                        "queue_timeout",
+                        msg,
+                        waited_s=round(waited, 1),
+                        session=session_key.split("#", 1)[0],
+                    )
+                    raise AdmissionRefused(
+                        503,
+                        msg,
+                        code="queue_timeout",
+                        err_type="server_error",
+                        headers={"Retry-After": "5"},
+                    ) from None
             else:
-                # Granted in the same loop tick the waiter was cancelled, or
-                # the waiter was cancelled after _pump skipped its future:
-                # release any grant that was created instead of leaking it.
-                grant = waiter.grant
-                if (
-                    grant is None
-                    and waiter.future is not None
-                    and waiter.future.done()
-                    and not waiter.future.cancelled()
-                ):
-                    try:
-                        grant = waiter.future.result()
-                    except Exception:
-                        grant = None
-                if grant is not None:
-                    try:
-                        self.release(grant)
-                    except Exception:
-                        pass
+                grant = await waiter.future
+        except asyncio.CancelledError:
+            self._discard(waiter)
             raise
+        waited_ms = (time.monotonic() - t_enq) * 1e3
+        STATE.queue_wait_n += 1
+        STATE.queue_wait_ms_last = waited_ms
+        STATE.queue_wait_ms_max = max(STATE.queue_wait_ms_max, waited_ms)
+        if waited_ms >= 1000.0:
+            log.info(
+                "admission granted after %.1fs queue wait (session_key=***)",
+                waited_ms / 1e3,
+            )
+        return grant
+
+    def _discard(self, waiter: "_Waiter") -> None:
+        """Undo a waiter that timed out or was cancelled: no grant may leak."""
+        if waiter in self._waiters:
+            self._waiters.remove(waiter)
+            if waiter.future is not None and not waiter.future.done():
+                waiter.future.cancel()
+            self._pump()
+            return
+        grant = waiter.grant
+        if (
+            grant is None
+            and waiter.future is not None
+            and waiter.future.done()
+            and not waiter.future.cancelled()
+        ):
+            try:
+                grant = waiter.future.result()
+            except Exception:
+                grant = None
+        if grant is not None and not getattr(grant, "released", False):
+            try:
+                self.release(grant)
+            except Exception:
+                pass
 
     def _pump(self) -> None:
         """Admit waiters strictly in arrival order while slots are free."""
@@ -973,7 +1151,6 @@ class AdmissionGate:
                 if self.active == 0:
                     # Nothing in flight can free room: it can never fit.
                     self._waiters.popleft()
-                    STATE.refused += 1
                     if not w.future.done():
                         w.future.set_exception(_pool_refusal(w.reservation))
                 break
@@ -1260,6 +1437,9 @@ class GenerationStream:
         self.stop_hit = False
         self.rid = f"{'chatcmpl' if kind == 'chat' else 'cmpl'}-{uuid.uuid4().hex[:24]}"
         self.t_request = time.perf_counter()
+        # Admission-time refusal (queue timeout / VRAM floor) set before the
+        # engine was called: the stream aborts without a turn metric or error.
+        self._refused_before_engine = False
 
     async def __aiter__(self) -> AsyncGenerator[tuple[str, str], None]:
         """Yield ``("reasoning"|"content", text)`` deltas."""
@@ -1411,6 +1591,11 @@ class GenerationStream:
                     self.session_key,
                     on_waiter=remember_waiter,
                 )
+            except AdmissionRefused:
+                # Admission refusal (queue_timeout / insufficient_kv_pool):
+                # the helper already counted and logged it; no turn ran.
+                self._refused_before_engine = True
+                raise
             except asyncio.CancelledError:
                 if disconnected.is_set():
                     # The watcher cancelled the queued waiter's future; this is
@@ -1430,6 +1615,15 @@ class GenerationStream:
             if await self.request.is_disconnected():
                 cancelled = True
                 return
+            # Live VRAM floor right before prefill (Sprint A): free VRAM can
+            # have shrunk while this request waited in the queue.  Refuse 503
+            # `insufficient_vram` instead of risking a mid-prefill OOM that
+            # would kill the engine and all four ranks.
+            try:
+                _check_vram_floor(self.reservation)
+            except AdmissionRefused:
+                self._refused_before_engine = True
+                raise
             fut = engine.generate(
                 self.prompt_ids,
                 max_tokens=self.max_tokens,
@@ -1489,15 +1683,28 @@ class GenerationStream:
             cancel.set()
             STATE.active_cancels.discard(cancel)
             STATE.inflight -= 1
-            if cancelled:
-                STATE.cancelled += 1
-            # Record the session first, then release the grant: the release
-            # re-plans queued waiters against the updated session table.
-            self._finish(res, cancelled)
-            if grant is not None:
-                gate.release(grant)
-            elif STATE.waiting > 0:
-                STATE.waiting -= 1
+            if self._refused_before_engine:
+                # Refused before the engine ran: no turn metric and no `errored`
+                # bump; only release the seat/waiting count.
+                if grant is not None:
+                    gate.release(grant)
+                elif STATE.waiting > 0:
+                    STATE.waiting -= 1
+            else:
+                if cancelled:
+                    STATE.cancelled += 1
+                    # A cancelled turn's engine session is reset/cleared by the
+                    # library (prefill abort) or advanced past what the client
+                    # saw (decode abort): drop the slot record so the next turn
+                    # is accounted as a fresh slot and the table stays truthful.
+                    STATE.sessions.pop(self.session_key, None)
+                # Record the session first, then release the grant: the release
+                # re-plans queued waiters against the updated session table.
+                self._finish(res, cancelled)
+                if grant is not None:
+                    gate.release(grant)
+                elif STATE.waiting > 0:
+                    STATE.waiting -= 1
 
     def _route(self, text: str, final: bool = False) -> list[tuple[str, Any]]:
         """Split ``text`` into typed deltas and accumulate the two streams.
@@ -1659,7 +1866,7 @@ class GenerationStream:
                       _slot_name(self.user_base, self.session_key), engine_error)
         log.info(
             "req %s %s user=%s slot=%s prompt=%d gen=%d finish=%s ttft=%.1fms "
-            "cache=%d delta=%d swap=%.1fms rounds=%d tok/round=%.2f "
+            "queue=%.0fms cache=%d delta=%d swap=%.1fms rounds=%d tok/round=%.2f "
             "round_p50=%.2fms per-token=%.2fms decode=%.1ftok/s wall=%.0fms",
             self.rid,
             self.kind,
@@ -1669,6 +1876,7 @@ class GenerationStream:
             completion,
             finish,
             self.meta["ttft_ms"] or 0.0,
+            getattr(self, "_queue_wait_ms", 0.0),
             self.meta["cache_hit_tokens"],
             self.meta["prefill_delta_tokens"],
             self.meta["swap_ms"],
@@ -1778,7 +1986,7 @@ async def lifespan(app: FastAPI):
             log.info("engine closed in %.1fs", time.perf_counter() - t0)
 
 
-app = FastAPI(title="soniva-infer", version="0.3.1", lifespan=lifespan)
+app = FastAPI(title="soniva-infer", version="0.3.2", lifespan=lifespan)
 
 
 @app.exception_handler(AdmissionRefused)
@@ -1814,13 +2022,15 @@ async def _engine_failure_handler(_request: Request, exc: EngineFailure) -> JSON
     )
 
 
-@app.middleware("http")
-async def _require_api_key(request: Request, call_next):
-    """Bearer auth for every route except the liveness probe."""
+def _auth_denied(path: str, authorization: str) -> Optional[JSONResponse]:
+    """Bearer auth for every route except the liveness probe.
+
+    Returns the 401 response to send, or None when the request may proceed.
+    """
     key = API_KEY
-    if key is None or request.url.path == "/health":
-        return await call_next(request)
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if key is None or path == "/health":
+        return None
+    scheme, _, token = authorization.partition(" ")
     # Compare bytes: compare_digest on str raises for non-ASCII input, and the
     # header is attacker-controlled.
     if scheme.lower() != "bearer" or not secrets.compare_digest(
@@ -1837,7 +2047,50 @@ async def _require_api_key(request: Request, call_next):
             status_code=401,
             headers={"WWW-Authenticate": "Bearer"},
         )
+    return None
+
+
+async def _require_api_key(request: Request, call_next):
+    """Request/call_next wrapper kept for the auth unit tests."""
+    resp = _auth_denied(request.url.path, request.headers.get("authorization", ""))
+    if resp is not None:
+        return resp
     return await call_next(request)
+
+
+class _AuthMiddleware:
+    """Pure ASGI bearer-auth middleware for every route except ``/health``.
+
+    Deliberately **not** ``@app.middleware("http")`` (Starlette's
+    ``BaseHTTPMiddleware``): that wrapper intercepts/wraps the ASGI ``receive``
+    channel, so ``Request.is_disconnected()`` inside a route always returned
+    False.  The 50 ms disconnect watcher therefore never fired and a client
+    closing mid-prefill left the engine prefilling the whole prompt (measured
+    live 2026-12-17: 70k-token prefill ran 221 s to completion after the socket
+    closed at 2 s).  A pure ASGI middleware passes ``receive`` straight through
+    so ``is_disconnected()`` returns ``http.disconnect`` at the next poll.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        auth = ""
+        for name, value in scope.get("headers") or []:
+            if name.lower() == b"authorization":
+                auth = value.decode("latin-1")
+                break
+        resp = _auth_denied(scope.get("path", ""), auth)
+        if resp is not None:
+            await resp(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_AuthMiddleware)
 
 
 # --------------------------------------------------------------------- endpoints
@@ -1859,6 +2112,21 @@ async def health() -> dict:
         "waiting": STATE.waiting,
         "max_concurrent": STATE.max_concurrent,
         "active_jobs": eng.active_jobs if eng else 0,
+        # Sprint A: queue-wait cap + telemetry and the refusal breakdown.
+        "queue_timeout_s": QUEUE_TIMEOUT_S,
+        "queue_wait_ms": {
+            "last": round(STATE.queue_wait_ms_last, 3),
+            "max": round(STATE.queue_wait_ms_max, 3),
+            "n": STATE.queue_wait_n,
+        },
+        "refused_reasons": dict(STATE.refused_reasons),
+        "vram": {
+            "free_bytes": _free_vram_bytes(),
+            "floor_bytes": VRAM_FLOOR_BYTES,
+            "score_cache_tokens": (
+                _score_cache_tokens(eng.ctx) if eng else _SCORE_CACHE_DEFAULT
+            ),
+        },
         "kv_pool": eng.pool_stats() if eng else None,
         "served": STATE.served,
         "cancelled": STATE.cancelled,
