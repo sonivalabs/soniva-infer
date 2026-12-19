@@ -1,4 +1,4 @@
-# soniva-infer v0.4.1
+# soniva-infer v0.4.2
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
@@ -6,6 +6,12 @@ It serves `/v1/chat/completions` and `/v1/completions` over SSE, and both greedy
 sampled decode run the engine's **MTP speculative loop** (K=3 drafter + M=4 target
 verify) captured as **HIP graphs**, reaching **~214 tok/s** greedy and **209 tok/s**
 exact sampled on 128-token code generations (133 tok/s sampled on prose chat).
+
+v0.4.2 fixes a host thread-pool lost-wakeup deadlock in the v0.4.1 parallel host top-k
+path: `snvht::Pool::run()` now publishes jobs under the condition-variable mutex and
+re-notifies after a bounded wait, with **byte-identical device `.text`** (`82f63b7a…`),
+no measurable lock overhead (**1.0007×** sampled chat / **1.0037×** sampled code round
+p50) and the full v0.4.1 speedup preserved (**207.2 tok/s** sampled code).
 
 v0.4.1 trims the sampled-spec residuals: the host logit transform is sharded across
 a persistent 4-thread host pool (bit-identical distributions) and a verify round now
@@ -21,6 +27,47 @@ v0.2.2 fixes the greedy token-id defect found in 0.2.1: every cross-rank argmax 
 now adds the vocab-shard offset `rank × VOCAB_L`, so greedy decode emits correct global
 token ids and reaches EOS. Everything here is measured on a real 4× R9700 node; numbers
 carry the experiment ledger they came from, and anything not yet verified is labelled.
+
+### What changed in 0.4.2
+
+- **Host thread-pool lost-wakeup fix (`engine/snv_hosttopk.inc`).**
+  `snvht::Pool::run()` now holds `mu_` while publishing `fn_/ctx_/n_`, resetting
+  `active_`, and incrementing `gen_`, closing the `std::condition_variable`
+  lost-wakeup race in v0.4.1: a helper thread that evaluated its wait predicate
+  false (`gen_ == seen`) just before the notify could be preempted before entering
+  `pthread_cond_wait`, miss the wakeup, and sleep forever while the caller spun on
+  `active_ < NW-1` (one core at 100 %, GPU idle, `active_jobs: 1`; a long-context
+  sampled session stalled after 5,776 decoded tokens). `Pool::run()` publishes
+  under the mutex, notifies after releasing it, and adds a 10 ms bounded-wait
+  re-`notify_all()` safeguard (logged once) so a missed wake can never silently
+  hang the engine again. `SPIN_ITERS` becomes a member with a `set_spin_iters()`
+  test hook. Reproducer (`SPIN_ITERS=0`): pre-fix hangs in < 10 iterations,
+  post-fix runs 5,000,000 iterations clean.
+- **Condvar pool stress test (`engine/test_hosttopk.cpp`).**
+  A 2 × 1,000,000-iteration stress test (condvar-forced `spin_iters=0` and the
+  production `spin=60000` path) with a 2 s stall watchdog that fails the test
+  instead of hanging, and per-shard completion counts checked every iteration;
+  the 36 bit-identity cases are unchanged. `tests/test_backlog7.py` gains a
+  structure test for the mutex publish/re-notify path (239/239 tests on the
+  reference node).
+- **Host-only, device `.text` unchanged.**
+  Library md5 `32cf7ac6…` (sha256 `3c487558…`, 1 188 200 B; generated source
+  `cab8934a…`, locked engine source `14538a1d…` untouched), +4096 B code-BO guard
+  (text 401 808 → 405 904 B), 366 dynsyms / 29 `soniva_*` unchanged. Raw device
+  `.text` 401 808 B sha256 **`82f63b7a…`** — byte-identical to v0.4.1 and v0.4.0;
+  disassembly 127 functions / 71 664 instructions, 0 unknown/invalid, 111/111
+  barrier pairs, 0 boundary / 0 scope-op violations; scratch dry-run 35/35, 0 fails.
+- **No measurable lock overhead; Backlog #7 speedup preserved.**
+  Interleaved A/B vs v0.4.1 (15 rows/arm/mode): greedy round p50 16.3760 → 16.3739 ms
+  (0.9999 [0.9983, 1.0009]); sampled chat 16.7186 → 16.7299 ms (**1.0007**
+  [0.9991, 1.0032]); sampled code 16.8517 → 16.9143 ms (**1.0037** [1.0014, 1.0103]).
+  Interleaved A/B vs v0.4.0: sampled chat round p50 17.3368 → 16.7584 ms
+  (**0.9666** [0.9628, 0.9677]); sampled code 17.7182 → 17.0674 ms (**0.9633**
+  [0.9529, 0.9643], 195.27 → **207.23 tok/s**); greedy 16.3970 → 16.3899 ms (0.9996),
+  first token identical `1206`. Live smoke: 2048-token sampled `finish=length`,
+  798 rounds, round p50 16.74 ms, **151.4 tok/s**; SSE 256 tokens / 91 frames /
+  `[DONE]` / no U+FFFD.
+- Version strings, `pyproject.toml` and the FastAPI app report `0.4.2`.
 
 ### What changed in 0.4.1
 
@@ -555,7 +602,7 @@ Two things to know:
 
 ```bash
 # build the image (compiles libsoniva_infer.so for gfx1201; no GPU needed to build)
-docker build -t soniva-infer:0.4.1 .
+docker build -t soniva-infer:0.4.2 .
 
 # run — mount the checkpoint at /models and pass through the GPUs.
 # Device passthrough only: never use --privileged (it grants the container the
@@ -566,7 +613,7 @@ docker run --rm -it \
   -e SONIVA_API_KEY="${SONIVA_API_KEY:-}" \
   -p 127.0.0.1:8000:8000 \
   -v /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4:/models \
-  soniva-infer:0.4.1
+  soniva-infer:0.4.2
 ```
 
 The container binds `0.0.0.0` internally (so `-p` can reach it); the publish
@@ -711,7 +758,7 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   runtime venv: pip/setuptools are upgraded at build time and `tokenizers` is
   installed without its unused `huggingface-hub` dependency (whose `filelock`
   pin has advisories with no Python-3.10 fix). Re-run it with
-  `docker run --rm --entrypoint bash soniva-infer:0.4.1 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
+  `docker run --rm --entrypoint bash soniva-infer:0.4.2 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
 - **Residual risk.** The image runs as root inside the container (ROCm device
   access), and there is no per-request rate limit or request-size cap. Treat it
   as a single-tenant server behind a proxy.
@@ -911,6 +958,33 @@ v0.1 failure mode. Measured: 8 in-flight requests cancelled, process exit in
 **7.0 s**, VRAM back to 59 MB/card 3 s later.
 
 ## Verification status
+
+**v0.4.2 (2026-12-19):** library md5 `32cf7ac6…` (sha256 `3c487558…`,
+1 188 200 B; generated source `cab8934a…`, locked engine source `14538a1d…`
+untouched), host C++ only — **device `.text` byte-identical to v0.4.1 and v0.4.0**
+(raw 401 808 B, sha256 `82f63b7a…`; guarded 405 904 B, `125c3db3…`). Guarded build
+PASS: +4096 B code-BO guard (text 401 808 → 405 904 B), round-trip guard bin
+embedded, 366 dynsyms / 29 `soniva_*` unchanged; disassembly 127 functions /
+71 664 instructions, 0 unknown/invalid, 111/111 barrier pairs, 0 boundary / 0
+scope-op violations; dry-run spec 35/35; scratch-VRAM dry run 35/35, 0 fails.
+Host top-k harness: 36 bit-identity cases; new condvar pool stress test
+2 × 1,000,000 iterations (spin=0 and spin=60000) PASS with stall watchdog.
+**239/239 tests** on the reference node (238 existing + 1 structure test for the
+mutex publish/re-notify path). Decode A/B (interleaved, 15 rows/arm/mode):
+vs v0.4.1 — greedy round p50 16.3760 → 16.3739 ms (0.9999 [0.9983, 1.0009]),
+sampled chat 16.7186 → 16.7299 ms (**1.0007** [0.9991, 1.0032]), sampled code
+16.8517 → 16.9143 ms (**1.0037** [1.0014, 1.0103]); vs v0.4.0 — sampled chat
+17.3368 → 16.7584 ms (**0.9666** [0.9628, 0.9677]), sampled code 17.7182 →
+17.0674 ms (**0.9633** [0.9529, 0.9643], 195.27 → **207.23 tok/s**), greedy
+16.3970 → 16.3899 ms (0.9996), first token identical `1206`. Live deploy on the
+reference node: `/health` HTTP 200 after 125 s, `init_s 118.5`, `errored 0`,
+`sse_batch true`, `tool_calls true`, `vram.flash_prefill true`, OpenAPI
+`info.version` `0.4.2`; rollback `~/libsoniva_infer.so.rollback-dc1ac862`
+(`dc1ac862…`, md5 verified) and prior rollbacks intact. Live smoke: 2048-token
+sampled `ignore_eos` `finish=length`, 798 rounds, round p50 16.74 ms, **151.4
+tok/s**, 13.87 s wall; SSE 256-token stream 91 frames, `[DONE]`, no U+FFFD;
+`/health` served 2 / errored 0 / active_jobs 0. Ledger: internal lab repo,
+experiment `2026-12-18-soniva-infer-hosttopk-hang`.
 
 **v0.4.1 (2026-12-18):** library md5 `dc1ac862…` (sha256 `a936c5fe…`,
 1 187 664 B; generated source `cab8934a…`, locked engine source `14538a1d…`

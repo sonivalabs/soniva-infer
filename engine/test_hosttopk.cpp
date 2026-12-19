@@ -8,11 +8,14 @@
 // and tie-heavy logits and across K in {1, 2, 20, 40, 1024, 8192}, and that both
 // equal std::partial_sort under the (logit desc, id asc) total order.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
+#include <thread>
 #include <vector>
 
 #include "snv_hosttopk.inc"
@@ -68,6 +71,72 @@ static std::vector<std::pair<float, int>> reference_topk(const std::vector<float
 static double now_ms() {
   using clk = std::chrono::steady_clock;
   return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+}
+
+// ------------------------------------------------------------- pool stress test
+// Regression for the v0.4.1 lost-wakeup hang: Pool::run() published gen_
+// without holding mu_.  With spin_iters=0 every job goes through the condvar
+// wake path, where the original build hangs within a handful of iterations.
+// A watchdog turns a hang into a FAIL instead of blocking the suite.
+static std::atomic<long long> g_stress_iter{0};
+static std::atomic<long long> g_stress_beat{0};
+static std::atomic<long long> g_stress_count[snvht::NW];
+
+static void stress_job(int s, void *) {
+  g_stress_count[s].fetch_add(1, std::memory_order_relaxed);
+  volatile int x = 0;
+  for (int i = 0; i < 32; ++i) x += i;
+  (void)x;
+}
+
+static int run_pool_stress(long long iters, int spin_iters) {
+  snvht::Pool pool;
+  pool.set_spin_iters(spin_iters);
+  for (int s = 0; s < snvht::NW; ++s) g_stress_count[s].store(0);
+  g_stress_iter.store(0);
+  g_stress_beat.store(0);
+  std::atomic<bool> done{false};
+  std::thread watchdog([&] {
+    long long last = -1;
+    int stuck = 0;
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      if (done.load(std::memory_order_acquire)) return;
+      const long long b = g_stress_beat.load(std::memory_order_acquire);
+      if (b == last) {
+        if (++stuck >= 4) {
+          printf("FAIL pool stress: stalled at iter %lld (spin_iters=%d) — lost wakeup?\n",
+                 g_stress_iter.load(std::memory_order_relaxed), spin_iters);
+          fflush(stdout);
+          std::_Exit(1);
+        }
+      } else {
+        stuck = 0;
+        last = b;
+      }
+    }
+  });
+  const double t0 = now_ms();
+  for (long long i = 0; i < iters; ++i) {
+    g_stress_iter.store(i, std::memory_order_relaxed);
+    pool.run(snvht::NW, stress_job, nullptr);
+    g_stress_beat.store(i, std::memory_order_release);
+    for (int s = 0; s < snvht::NW; ++s) {
+      if (g_stress_count[s].load(std::memory_order_relaxed) != i + 1) {
+        printf("FAIL pool stress: shard %d count %lld at iter %lld\n", s,
+               g_stress_count[s].load(std::memory_order_relaxed), i);
+        fflush(stdout);
+        std::_Exit(1);
+      }
+    }
+  }
+  const double ms = now_ms() - t0;
+  pool.stop();
+  done.store(true, std::memory_order_release);
+  watchdog.join();
+  printf("pool stress: %lld iters spin_iters=%d in %.1f ms PASS\n", iters,
+         spin_iters, ms);
+  return 0;
 }
 
 int main() {
@@ -140,6 +209,10 @@ int main() {
            t_serial, t_shard, t_serial / t_shard);
     p2.stop();
   }
+
+  // Lost-wakeup regression: condvar-forced (spin 0) + production spin path.
+  run_pool_stress(1000000LL, 0);
+  run_pool_stress(1000000LL, 60000);
 
   if (fails) {
     printf("test_hosttopk: %d FAILURES\n", fails);

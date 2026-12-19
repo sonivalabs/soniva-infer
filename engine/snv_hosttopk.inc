@@ -30,8 +30,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -141,38 +144,78 @@ class Pool {
     active_.store(0, std::memory_order_release);
   }
 
+  // Test hook: 0 forces every job through the condvar wake path instead of the
+  // hot spin loop (the lost-wakeup regression stress).  Call before run().
+  void set_spin_iters(int n) { spin_iters_ = n < 0 ? 0 : n; }
+
   // Run fn(i, ctx) for i = 0..n-1 across the pool; blocks until all complete.
   // n <= NW (the only caller uses n == NW); for n <= 1 runs inline.
   void run(int n, JobFn fn, void *ctx) {
     if (n <= 0) return;
     if (n == 1) { fn(0, ctx); return; }
     if (!started_) start();
-    fn_ = fn;
-    ctx_ = ctx;
-    n_ = n;
-    active_.store(0, std::memory_order_release);
-    gen_.fetch_add(1, std::memory_order_release);
+    {
+      // Publish the job while holding mu_, the mutex the helpers' wait
+      // predicate is evaluated under.  Publishing outside mu_ leaves a window
+      // where a helper checks `gen_ == seen` (false -> it is about to wait),
+      // is preempted before entering pthread_cond_wait, and misses the
+      // notify_all that lands in between; it then sleeps forever while the
+      // caller spins on active_ < NW-1.  Holding mu_ closes that window: the
+      // caller cannot increment gen_ until the helper is inside the wait.
+      std::lock_guard<std::mutex> lk(mu_);
+      fn_ = fn;
+      ctx_ = ctx;
+      n_ = n;
+      active_.store(0, std::memory_order_release);
+      gen_.fetch_add(1, std::memory_order_release);
+    }
     cv_.notify_all();
     fn(0, ctx);
+    // Wait for the NW-1 helpers.  Normal waits are tens of microseconds, so
+    // the clock is sampled only after 65536 pause iterations; if a wait
+    // reaches 10 ms, re-broadcast the condvar (defence in depth: a missed wake
+    // must not hang the engine) and log once.
+    uint64_t spins = 0;
+    bool logged = false;
+    auto t0 = std::chrono::steady_clock::now();
     while (active_.load(std::memory_order_acquire) < NW - 1) {
 #if defined(__x86_64__) || defined(__i386__)
       __builtin_ia32_pause();
 #elif defined(__aarch64__)
       asm volatile("yield" ::: "memory");
 #endif
+      if ((++spins & 0xFFFFu) == 0u) {
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
+        if (ms >= 10.0) {
+          if (!logged) {
+            logged = true;
+            std::fprintf(stderr,
+                         "snvht::Pool: waited %.1f ms for helpers (gen=%d active=%d); re-notify\n",
+                         ms, gen_.load(std::memory_order_acquire),
+                         active_.load(std::memory_order_acquire));
+          }
+          cv_.notify_all();
+          t0 = now;
+        }
+      }
     }
   }
 
  private:
-  static constexpr int SPIN_ITERS = 60000;   // ~1.5 ms on Zen3; covers one GPU chain step
+  // Brief spin so the burst of transforms inside one sampled round stays hot.
+  // ~1.5 ms on Zen3; covers one GPU chain step in the same round.
+  static constexpr int DEFAULT_SPIN_ITERS = 60000;
+  int spin_iters_ = DEFAULT_SPIN_ITERS;
 
   void worker_loop(int wid) {
     int seen = 0;
+    const int spin_limit = spin_iters_;
     for (;;) {
       // Brief spin so the burst of transforms inside one sampled round stays hot.
       int s = 0;
       while (gen_.load(std::memory_order_acquire) == seen &&
-             !stop_.load(std::memory_order_acquire) && s < SPIN_ITERS) {
+             !stop_.load(std::memory_order_acquire) && s < spin_limit) {
 #if defined(__x86_64__) || defined(__i386__)
         __builtin_ia32_pause();
 #elif defined(__aarch64__)

@@ -90,6 +90,24 @@ class EngineStructureTest(unittest.TestCase):
         self.assertIn("g_host_parallel = !(getenv(", src)
         self.assertIn("snv_host_pool_stop();", src)
 
+    def test_hosttopk_publish_under_mutex_and_renotify(self):
+        """Pool::run must publish gen_ under mu_ (lost-wakeup regression)."""
+        src = _read("snv_hosttopk.inc")
+        i = src.index("void run(int n, JobFn fn, void *ctx)")
+        k = src.index("gen_.fetch_add(1", i)
+        j = src.index("fn(0, ctx);", k)
+        block = src[i:j]
+        self.assertIn("std::lock_guard<std::mutex> lk(mu_);", block)
+        self.assertLess(block.index("std::lock_guard"),
+                        block.index("gen_.fetch_add(1"))
+        self.assertIn("cv_.notify_all();", block[block.index("gen_.fetch_add(1"):])
+        self.assertIn("re-notify", src)
+        self.assertIn("set_spin_iters", src)
+        harness = _read("test_hosttopk.cpp")
+        self.assertIn("pool stress", harness)
+        self.assertIn("set_spin_iters(spin_iters)", harness)
+        self.assertIn("std::_Exit(1)", harness)
+
 
 # ------------------------------------------------------- 2. C++ harness bit-check
 class HostTopkHarnessTest(unittest.TestCase):
