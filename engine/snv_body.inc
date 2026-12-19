@@ -117,6 +117,9 @@
   g_snvtime = getenv("SNVTIME") != nullptr;
   g_prefill_opt = !(getenv("SONIVA_PREFILL_OPT") && !strcmp(getenv("SONIVA_PREFILL_OPT"), "0"));
   g_flash_prefill = !(getenv("SONIVA_FLASH_PREFILL") && !strcmp(getenv("SONIVA_FLASH_PREFILL"), "0"));
+  // Backlog #7: parallel host top-k for the sampled path (4 vocab shards on the
+  // persistent host pool).  SONIVA_HOST_PARALLEL=0 restores the serial scan.
+  g_host_parallel = !(getenv("SONIVA_HOST_PARALLEL") && !strcmp(getenv("SONIVA_HOST_PARALLEL"), "0"));
   chunk_alloc();
 
   // Score/P buffer: one static allocation sized for the common prompt range
@@ -1653,6 +1656,7 @@
       }
     } else if (req == SONIVA_REQ_SHUTDOWN) {
       spec_launch_stop();
+      snv_host_pool_stop();
       break;
     }
     // AR_SPIN_LIMIT fail-fast on the decode path: a normal round is 10-18 ms,

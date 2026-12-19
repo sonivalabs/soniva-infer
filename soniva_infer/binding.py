@@ -160,6 +160,9 @@ class _Job:
     on_end: Optional[Callable[[GenResult], None]]
     t_submit: float
     session_key: Optional[str]
+    # Backlog #7: invoked once per verify round with the kept token ids (1..4)
+    # and the round timestamp, so the serving layer can batch one SSE frame.
+    on_round: Optional[Callable[[list[int], float], None]] = None
     state: str = "new"          # new -> prefill -> decode -> done
     handle: Optional[int] = None
     prefilled_abs: int = 0
@@ -172,6 +175,10 @@ class _Job:
 
 class SonivaEngine:
     """One process, one sequence, one serving thread."""
+
+    # Backlog #7: this engine reports round boundaries via on_round(tokens, ts)
+    # (the serving layer checks the attribute to stay compatible with stubs).
+    round_callbacks = True
 
     def __init__(
         self,
@@ -540,10 +547,12 @@ class SonivaEngine:
 
         stop = False
         kept = 0
+        round_toks: list[int] = []
         for r in range(n):
             tok = int(out[r])
             job.res.token_ids.append(tok)
             kept += 1
+            round_toks.append(tok)
             if job.on_token is not None:
                 try:
                     job.on_token(tok, len(job.res.token_ids) - 1, t1)
@@ -556,6 +565,14 @@ class SonivaEngine:
             if len(job.res.token_ids) >= job.max_tokens:
                 stop = True
                 break
+        if job.on_round is not None and round_toks:
+            # Backlog #7: one callback per verify round with the kept ids of this
+            # round (an EOS / max_tokens cut keeps only the tokens actually
+            # committed; the rewound tail is not reported).
+            try:
+                job.on_round(list(round_toks), t1)
+            except Exception:
+                log.exception("on_round callback failed")
         if stop:
             if kept < n and self.has_sessions:
                 rc = self._lib.soniva_step_rewind(kept)
@@ -686,6 +703,7 @@ class SonivaEngine:
         cancel: Optional[threading.Event] = None,
         on_token: Optional[Callable[[int, int, float], None]] = None,
         on_end: Optional[Callable[[GenResult], None]] = None,
+        on_round: Optional[Callable[[list[int], float], None]] = None,
         session_key: Optional[str] = None,
     ) -> concurrent.futures.Future:
         """Queue a generation job on the scheduler.
@@ -739,6 +757,7 @@ class SonivaEngine:
             cancel=cancel,
             on_token=on_token,
             on_end=on_end,
+            on_round=on_round,
             t_submit=time.perf_counter(),
             session_key=session_key,
         )

@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include "soniva_infer.h"
+#include "snv_hosttopk.inc"
 
 constexpr int SNV_CMAX = 256;
 constexpr int SNV_MG = 8;
@@ -143,6 +144,31 @@ static void snv_hist_window(const std::vector<int> &hist, int glen,
   for (int i = std::max(0, start - glen); i < nextra; ++i) win.push_back(extra[i]);
 }
 
+// Backlog #7: parallel host top-k (engine/snv_hosttopk.inc).  snv_build_dist()
+// fans the vocabulary scan across snvht::NW shard workers on a persistent host
+// pool; the k-way merge of sorted shard lists reproduces the serial top-K
+// bit-for-bit.  SONIVA_HOST_PARALLEL=0 restores the serial scan for A/B.
+static bool g_host_parallel = true;
+static snvht::Pool g_host_pool;
+// Per-shard top-K outputs and the merged list (engine-thread only: a single
+// distribution is sharded at a time; every call site is on the engine thread).
+static std::vector<std::pair<float, int>> g_ht_shards[snvht::NW];
+static std::vector<std::pair<float, int>> g_ht_merged;
+static constexpr int SNV_HT_KMAX = 8192;   // larger K keeps the serial scan
+struct SnvHtShardJob {
+  const float *lg;
+  int n;
+  int K;
+  int chunk;
+};
+static void snv_ht_shard_job(int s, void *ctx) {
+  const SnvHtShardJob *j = (const SnvHtShardJob *)ctx;
+  const int lo = s * j->chunk;
+  const int hi = (s + 1 == snvht::NW) ? j->n : lo + j->chunk;
+  snvht::topk_scan(j->lg, lo, hi, j->K, g_ht_shards[s]);
+}
+static void snv_host_pool_stop() { g_host_pool.stop(); }
+
 // Build the truncated, normalised sampling distribution from `lg` (VOCAB floats,
 // modified in place only for the repetition-penalty window).  Same semantics as
 // the plain sampler: penalty over `win` (per occurrence, in order), temperature,
@@ -204,16 +230,33 @@ static void snv_build_dist(const soniva_sampling_cfg &cfg, const std::vector<int
   if (K < VOCAB) {
     // Top-K by scan + min-heap of the K best (root = worst kept).  Same set and
     // order as std::partial_sort under the total order (logit desc, id asc).
-    std::vector<std::pair<float, int>> heap;
-    heap.reserve((size_t)K);
-    for (int i = 0; i < K; ++i) heap.push_back(std::make_pair(lg[i], i));
-    for (int i = K / 2 - 1; i >= 0; --i) sift_down(heap, i);
-    for (int i = K; i < VOCAB; ++i) {
-      const std::pair<float, int> cand(lg[i], i);
-      if (better(cand, heap[0])) { heap[0] = cand; sift_down(heap, 0); }
+    // Backlog #7: with the host pool enabled the scan runs on snvht::NW vocab
+    // shards and the sorted shard lists are merged under the same total order —
+    // bit-identical idx/p to the serial scan below (each shard's top-K covers
+    // every global top-K candidate; see snv_hosttopk.inc).
+    bool sharded = false;
+    if (g_host_parallel && K <= SNV_HT_KMAX && (VOCAB % snvht::NW) == 0) {
+      SnvHtShardJob job;
+      job.lg = lg; job.n = VOCAB; job.K = K; job.chunk = VOCAB / snvht::NW;
+      g_host_pool.run(snvht::NW, snv_ht_shard_job, &job);
+      snvht::topk_merge(g_ht_shards, snvht::NW, K, g_ht_merged);
+      if ((int)g_ht_merged.size() == K) {
+        for (int i = 0; i < K; ++i) idx[i] = g_ht_merged[i].second;
+        sharded = true;
+      }
     }
-    std::sort(heap.begin(), heap.end(), better);
-    for (int i = 0; i < K; ++i) idx[i] = heap[i].second;
+    if (!sharded) {
+      std::vector<std::pair<float, int>> heap;
+      heap.reserve((size_t)K);
+      for (int i = 0; i < K; ++i) heap.push_back(std::make_pair(lg[i], i));
+      for (int i = K / 2 - 1; i >= 0; --i) sift_down(heap, i);
+      for (int i = K; i < VOCAB; ++i) {
+        const std::pair<float, int> cand(lg[i], i);
+        if (better(cand, heap[0])) { heap[0] = cand; sift_down(heap, 0); }
+      }
+      std::sort(heap.begin(), heap.end(), better);
+      for (int i = 0; i < K; ++i) idx[i] = heap[i].second;
+    }
   } else {
     std::iota(idx.begin(), idx.end(), 0);
     auto cmp = [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); };

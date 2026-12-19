@@ -1,11 +1,17 @@
-# soniva-infer v0.4.0
+# soniva-infer v0.4.1
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
 It serves `/v1/chat/completions` and `/v1/completions` over SSE, and both greedy and
 sampled decode run the engine's **MTP speculative loop** (K=3 drafter + M=4 target
-verify) captured as **HIP graphs**, reaching **~214 tok/s** greedy and **195 tok/s**
-exact sampled on 128-token code generations (129 tok/s sampled on prose chat).
+verify) captured as **HIP graphs**, reaching **~214 tok/s** greedy and **209 tok/s**
+exact sampled on 128-token code generations (133 tok/s sampled on prose chat).
+
+v0.4.1 trims the sampled-spec residuals: the host logit transform is sharded across
+a persistent 4-thread host pool (bit-identical distributions) and a verify round now
+emits one batched SSE delta frame instead of one per token — `−0.65 ms/round` sampled
+chat, `−0.86 ms/round` sampled code, with byte-identical device `.text` and greedy
+round time unchanged.
 
 v0.4.0 doubles down on prefill: WMMA expert kernels and a fused causal flash-prefill
 attention kernel cut 64K TTFT from 224.2 s (v0.3.2) to **55.3 s** (>4×) and 128K TTFT
@@ -15,6 +21,58 @@ v0.2.2 fixes the greedy token-id defect found in 0.2.1: every cross-rank argmax 
 now adds the vocab-shard offset `rank × VOCAB_L`, so greedy decode emits correct global
 token ids and reaches EOS. Everything here is measured on a real 4× R9700 node; numbers
 carry the experiment ledger they came from, and anything not yet verified is labelled.
+
+### What changed in 0.4.1
+
+- **Parallel host top-k for the sampled path (`engine/snv_hosttopk.inc`,
+  `snv_build_dist()`).** Each verify round on the `temperature > 0` rejection-sampling
+  path builds up to 7 distributions (1 pending + 3 draft `q` + up to 4 target `p`
+  rows), and every `snv_build_dist()` scans all 248 320 logits with a scan + min-heap
+  of the K best — the dominant host cost of the round (`qb 0.54 + pb 0.51 ms/round`
+  at baseline). The scan now runs on `snvht::NW = 4` vocabulary shards
+  (`VOCAB / 4 = 62 080` logits each) on a persistent 4-thread host pool (the calling
+  thread is worker 0; helpers spin briefly between jobs, ~1.5 µs wake). Every shard
+  runs the *same* scan + min-heap comparator as the serial sampler and returns its
+  top-K sorted under the same `(logit desc, id asc)` total order; the k-way merge of
+  the 4 sorted lists reproduces the serial top-K **bit-for-bit** (any element outside
+  its shard's top-K has ≥ K better elements in that shard, so it cannot be in the
+  global top-K), and softmax / top-p nucleus / normalisation stay unchanged on the
+  merged K list. `SONIVA_HOST_PARALLEL=0` restores the serial scan for A/B.
+  Result: **3.5× faster host transforms** in the standalone harness (0.254 → 0.072
+  ms/distribution; 36 adversarial/random cases bit-identical to serial and to
+  `std::partial_sort`), `qb 0.54 → 0.18 ms` and `pb 0.51 → 0.20 ms` per round in the
+  engine. Interleaved A/B (b1,c1,b2,c2,b3,c3; 15 rows/arm): sampled chat round p50
+  **17.357 → 16.706 ms** (ratio 0.9625, 95 % CI [0.9588, 0.9678], **−0.65 ms**),
+  ITL p50 8.656 → 8.316 ms; sampled code round p50 **17.686 → 16.829 ms** (0.9516
+  [0.9487, 0.9536], **−0.86 ms**), ITL p50 4.465 → 4.242 ms, decode **195.2 →
+  209.4 tok/s** (1.0728 [1.0308, 1.1133]). Greedy round p50 **16.3678 → 16.3681 ms**
+  (1.0000 [0.9989, 1.0016]), first token identical; device `.text` byte-identical to
+  the v0.4.0 library (401 808 B, sha256 `82f63b7a…`). Distribution gate: 750
+  requests/arm across 5 `(temperature, top_p, top_k)` configs, TV 0.0000–0.0323,
+  permutation p 0.87–1.00. `K > 8192` and the `top_k == 0, top_p == 1` full-vocab
+  branch stay on the serial path.
+- **Round-batched SSE (`SONIVA_SSE_BATCH`, default `1`).** A speculative verify round
+  accepts 1–4 tokens at one timestamp; the binding now reports the round once
+  (`on_round(kept_ids, ts)`) and the server emits **one content delta frame per
+  round** instead of one per token. On a 64-token sampled stream (29 rounds) frames
+  drop **67 → 32** (content frames 64 → 29, **1.00 vs 2.21 per round**). The batched
+  text is detokenized token-by-token through the incremental UTF-8 stream
+  (multi-byte characters split across tokens or rounds never emit U+FFFD), the
+  stop-string hold is applied once to the whole batched delta (a stop sequence
+  spanning a round boundary is trimmed with no leak), tool-call deltas still
+  reassemble to the same JSON/`finish_reason: "tool_calls"`, the `usage` chunk and
+  `[DONE]` framing are unchanged, and content is byte-identical between the batched
+  and per-token paths. `SONIVA_SSE_BATCH=0` restores per-token frames; `/health` and
+  the request metrics gain `sse_batch`.
+- **Tests:** `tests/test_backlog7.py` adds 17 tests (engine structure, C++ harness
+  compile+run bit-identity, binding `on_round` incl. EOS/`max_tokens` trimming,
+  SSE per-round frames, the `SONIVA_SSE_BATCH=0` hatch, multi-byte UTF-8, stop
+  trimming across a batched round, tool-call deltas, usage chunk, the completions
+  route and the legacy stub-engine path) → **238/238** on the reference node
+  (221 + 17). Guarded build: library md5 `dc1ac862…` (sha256 `a936c5fe…`,
+  1 187 664 B), +4096 B code-BO guard, 29 `soniva_*` exports unchanged, locked
+  engine source `14538a1d…` untouched.
+- Version strings, `pyproject.toml` and the FastAPI app report `0.4.1`.
 
 ### What changed in 0.4.0
 
@@ -497,7 +555,7 @@ Two things to know:
 
 ```bash
 # build the image (compiles libsoniva_infer.so for gfx1201; no GPU needed to build)
-docker build -t soniva-infer:0.4.0 .
+docker build -t soniva-infer:0.4.1 .
 
 # run — mount the checkpoint at /models and pass through the GPUs.
 # Device passthrough only: never use --privileged (it grants the container the
@@ -508,7 +566,7 @@ docker run --rm -it \
   -e SONIVA_API_KEY="${SONIVA_API_KEY:-}" \
   -p 127.0.0.1:8000:8000 \
   -v /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4:/models \
-  soniva-infer:0.4.0
+  soniva-infer:0.4.1
 ```
 
 The container binds `0.0.0.0` internally (so `-p` can reach it); the publish
@@ -653,7 +711,7 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   runtime venv: pip/setuptools are upgraded at build time and `tokenizers` is
   installed without its unused `huggingface-hub` dependency (whose `filelock`
   pin has advisories with no Python-3.10 fix). Re-run it with
-  `docker run --rm --entrypoint bash soniva-infer:0.4.0 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
+  `docker run --rm --entrypoint bash soniva-infer:0.4.1 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
 - **Residual risk.** The image runs as root inside the container (ROCm device
   access), and there is no per-request rate limit or request-size cap. Treat it
   as a single-tenant server behind a proxy.
@@ -853,6 +911,40 @@ v0.1 failure mode. Measured: 8 in-flight requests cancelled, process exit in
 **7.0 s**, VRAM back to 59 MB/card 3 s later.
 
 ## Verification status
+
+**v0.4.1 (2026-12-18):** library md5 `dc1ac862…` (sha256 `a936c5fe…`,
+1 187 664 B; generated source `cab8934a…`, locked engine source `14538a1d…`
+untouched), host C++ + Python only — **device `.text` byte-identical to v0.4.0**
+(401 808 B, sha256 `82f63b7a…`). Guarded build PASS: +4096 B code-BO guard (text
+401 808 → 405 904 B), round-trip code object == padded `.bin`, 365 dynsyms /
+29 `soniva_*` unchanged; disassembly 127 functions / 71 664 instructions,
+0 unknown/invalid, 111/111 barrier pairs, 0 boundary / 0 scope-op violations,
+dry-run spec 35/35; scratch-VRAM dry run 35/35, 0 fails. Host top-k harness
+(`engine/test_hosttopk.cpp`): 36 cases bit-identical to serial and to
+`std::partial_sort` (node 0.254 → 0.072 ms/dist, 3.5×); **238/238 tests**
+on the reference node (221 existing + 17 in `tests/test_backlog7.py`). Decode A/B
+(interleaved b1,c1,b2,c2,b3,c3, 15 rows/arm): greedy round p50 16.3678 → 16.3681 ms
+(1.0000 [0.9989, 1.0016], first token identical `1206`); sampled chat round p50
+17.3573 → 16.7058 ms (**0.9625 [0.9588, 0.9678]**, −0.65 ms), ITL p50 8.6556 →
+8.3158 ms, tok/s 132.74 → 134.10 (1.0102 [0.9574, 1.1092]); sampled code round
+p50 17.6859 → 16.8291 ms (**0.9516 [0.9487, 0.9536]**, −0.86 ms), ITL p50 4.4653 →
+4.2419 ms, tok/s **195.24 → 209.45** (1.0728 [1.0308, 1.1133]). `SONIVA_SPEC_PROF=1`
+medians: qb 0.54 → 0.18 ms, pb 0.51 → 0.20 ms, total 17.44 → 16.69 ms
+(`SONIVA_HOST_PARALLEL=0` hatch: qb 0.75, pb 0.74, total 17.84). SSE gate: 64-token
+sampled stream 67 → 32 frames (content frames 64 → 29, 1.00 vs 2.21 per round),
+`SONIVA_SSE_BATCH=0` back to 67; content byte-identical, multibyte UTF-8 no U+FFFD,
+stop trimmed no leak, tool-call deltas reassemble, usage chunk `{25, 2, 27}` +
+`[DONE]`. Distribution gate: candidate `SONIVA_HOST_PARALLEL=0` vs default, 750
+requests/arm, 5 configs, TV 0.0000–0.0323, permutation p 0.87–1.00. Live deploy on
+the reference node: `/health` HTTP 200 after 120 s, `init_s 115.7`, `errored: 0`,
+`sse_batch: true`, `tool_calls: true`, `vram.flash_prefill: true`,
+`vram.score_cache_tokens: 0`, OpenAPI `info.version` `0.4.1`; rollback
+`~/libsoniva_infer.so.rollback-a03e3b0c` (`a03e3b0c…`, md5 verified) and prior
+rollbacks intact. Live smoke: chat stream 64 tok / 30 rounds / 16.63 ms round p50 /
+132.5 tok/s; sampled code 128 tok / 16.69 ms / 206.8 tok/s; tool-call stream
+`finish_reason: tool_calls` with parsed `{"command": "git status --short"}`;
+multibyte `愿你今天心情愉快，诸事顺遂。😊` no U+FFFD; stop trimmed; served 11 /
+errored 0. Ledger: internal lab repo, experiment `2026-12-18-soniva-infer-backlog7`.
 
 **v0.4.0 (2026-12-18):** library md5 `a03e3b0c…` (sha256 `981c51d0…`,
 1 177 624 B; generated source `a7e09817…`, locked engine source `14538a1d…`

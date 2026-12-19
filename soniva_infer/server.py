@@ -173,6 +173,14 @@ def _flash_prefill_enabled() -> bool:
     return os.environ.get("SONIVA_FLASH_PREFILL", "1") != "0"
 
 
+# Backlog #7: a speculative verify round accepts 1..4 tokens at one timestamp.
+# The binding reports the round once via on_round(tokens, ts); the stream emits
+# one SSE delta frame per round instead of one per token.  SONIVA_SSE_BATCH=0
+# restores per-token frames (A/B control; content is byte-identical).
+def _sse_batch_enabled() -> bool:
+    return os.environ.get("SONIVA_SSE_BATCH", "1") != "0"
+
+
 def _est_transient_score_bytes(prompt_tokens: int, ctx: int) -> int:
     """Per-rank transient S/P allocation above the resident cap for this prompt."""
     if _flash_prefill_enabled():
@@ -1445,6 +1453,7 @@ class GenerationStream:
         )
         self.tool_calls: list[dict] = []
         self.stop_hit = False
+        self.sse_batch = _sse_batch_enabled()
         self.rid = f"{'chatcmpl' if kind == 'chat' else 'cmpl'}-{uuid.uuid4().hex[:24]}"
         self.t_request = time.perf_counter()
         # Admission-time refusal (queue timeout / VRAM floor) set before the
@@ -1460,6 +1469,10 @@ class GenerationStream:
 
         def on_token(tid: int, idx: int, ts: float) -> None:
             loop.call_soon_threadsafe(q.put_nowait, ("tok", tid, ts))
+
+        def on_round(tids, ts: float) -> None:
+            # Backlog #7: one queue item per verify round (1..4 kept ids).
+            loop.call_soon_threadsafe(q.put_nowait, ("round", tids, ts))
 
         def on_end(res) -> None:
             try:
@@ -1634,6 +1647,14 @@ class GenerationStream:
             except AdmissionRefused:
                 self._refused_before_engine = True
                 raise
+            # Backlog #7: round-batched streaming when the engine can report
+            # round boundaries (SonivaEngine.round_callbacks) and batching is on;
+            # stub engines without the attribute keep the per-token path.
+            stream_cb: dict[str, Any] = {}
+            if self.sse_batch and getattr(engine, "round_callbacks", False):
+                stream_cb["on_round"] = on_round
+            else:
+                stream_cb["on_token"] = on_token
             fut = engine.generate(
                 self.prompt_ids,
                 max_tokens=self.max_tokens,
@@ -1644,9 +1665,9 @@ class GenerationStream:
                 seed=self.seed,
                 eos_ids=eos,
                 cancel=cancel,
-                on_token=on_token,
                 on_end=on_end,
                 session_key=self.session_key,
+                **stream_cb,
             )
             self._queue_wait_ms = queue_wait_ms
             while True:
@@ -1663,6 +1684,19 @@ class GenerationStream:
                 if item[0] == "disconnect":
                     cancelled = True
                     break
+                if item[0] == "round":
+                    # One batched delta per verify round: detokenize every kept
+                    # id in order, then apply the stop-string hold once so a stop
+                    # sequence can never leak across the batched text.
+                    _, tids, _ts = item
+                    text = ""
+                    for tid in tids:
+                        text += detok.push(int(tid))
+                    out = take(text)
+                    if out:
+                        for kind, piece in self._route(out):
+                            yield kind, piece
+                    continue
                 _, tid, _ts = item
                 out = take(detok.push(tid))
                 if out:
@@ -1825,6 +1859,7 @@ class GenerationStream:
             "accepted_per_round": round(accepted_per_round, 3),
             "accept_hist": accept_hist,
             "split_reasoning": self.split_reasoning,
+            "sse_batch": self.sse_batch,
             "reasoning_chars": len(self.reasoning),
             "content_chars": len(self.content),
             "round_p50_ms": _pct(round_ms, 0.50),
@@ -1996,7 +2031,7 @@ async def lifespan(app: FastAPI):
             log.info("engine closed in %.1fs", time.perf_counter() - t0)
 
 
-app = FastAPI(title="soniva-infer", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="soniva-infer", version="0.4.1", lifespan=lifespan)
 
 
 @app.exception_handler(AdmissionRefused)
@@ -2166,6 +2201,7 @@ async def health() -> dict:
         "auth_required": API_KEY is not None,
         "debug": DEBUG,
         "tool_calls": True,
+        "sse_batch": _sse_batch_enabled(),
     }
 
 
