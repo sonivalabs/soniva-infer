@@ -443,12 +443,26 @@ class QueueTimeoutTest(unittest.TestCase):
 # ------------------------------------------------------------ 2. VRAM floor
 class VramFloorTest(unittest.TestCase):
     def test_score_scratch_arithmetic_matches_engine_geometry(self):
-        # 9216 B/token/rank above the 16384-token resident S/P buffer.
-        self.assertEqual(server._est_transient_score_bytes(16384, 262144), 0)
-        self.assertEqual(server._est_transient_score_bytes(16500, 262144),
-                         (16640 - 16384) * 9216)
-        self.assertEqual(server._est_transient_score_bytes(262144, 262144),
-                         (262144 - 16384) * 9216)
+        # 9216 B/token/rank above the 16384-token resident S/P buffer on the
+        # legacy path (SONIVA_FLASH_PREFILL=0); 0 on the fused path (default).
+        old = os.environ.get("SONIVA_FLASH_PREFILL")
+        try:
+            os.environ["SONIVA_FLASH_PREFILL"] = "0"
+            self.assertEqual(server._est_transient_score_bytes(16384, 262144), 0)
+            self.assertEqual(server._est_transient_score_bytes(16500, 262144),
+                             (16640 - 16384) * 9216)
+            self.assertEqual(server._est_transient_score_bytes(262144, 262144),
+                             (262144 - 16384) * 9216)
+            os.environ.pop("SONIVA_FLASH_PREFILL", None)   # default: fused attention
+            self.assertEqual(server._est_transient_score_bytes(262144, 262144), 0)
+            self.assertEqual(server._est_transient_score_bytes(65536, 262144), 0)
+            os.environ["SONIVA_FLASH_PREFILL"] = "1"
+            self.assertEqual(server._est_transient_score_bytes(65536, 262144), 0)
+        finally:
+            if old is None:
+                os.environ.pop("SONIVA_FLASH_PREFILL", None)
+            else:
+                os.environ["SONIVA_FLASH_PREFILL"] = old
 
     def test_low_free_vram_refuses_503_insufficient_vram_before_prefill(self):
         engine = _FakeEngine()

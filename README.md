@@ -1,4 +1,4 @@
-# soniva-infer v0.3.2
+# soniva-infer v0.4.0
 
 An OpenAI-compatible streaming inference server for **Qwen3.8-Flash-Next** on a
 **4× AMD Radeon AI PRO R9700** node, built on the locked `engine_fp8s` HIP engine.
@@ -7,10 +7,63 @@ sampled decode run the engine's **MTP speculative loop** (K=3 drafter + M=4 targ
 verify) captured as **HIP graphs**, reaching **~214 tok/s** greedy and **195 tok/s**
 exact sampled on 128-token code generations (129 tok/s sampled on prose chat).
 
+v0.4.0 doubles down on prefill: WMMA expert kernels and a fused causal flash-prefill
+attention kernel cut 64K TTFT from 224.2 s (v0.3.2) to **55.3 s** (>4×) and 128K TTFT
+to **123.9 s**, with no measurable decode cost.
+
 v0.2.2 fixes the greedy token-id defect found in 0.2.1: every cross-rank argmax site
 now adds the vocab-shard offset `rank × VOCAB_L`, so greedy decode emits correct global
 token ids and reaches EOS. Everything here is measured on a real 4× R9700 node; numbers
 carry the experiment ledger they came from, and anything not yet verified is labelled.
+
+### What changed in 0.4.0
+
+- **WMMA MoE prefill (`snv_gate_up_wmma` / `snv_down_wmma`, `SONIVA_PREFILL_OPT`).**
+  The legacy expert kernels ran one 256-thread block per expert with a 40 KB static
+  LDS x-tile (1 block/CU) and re-read the expert weight slice per 8-token group, so
+  the hottest bucket serialised up to 23 weight passes in one block. The new kernels
+  use 16×16×16 fp16 WMMA fragments (f32 accumulate), fold the g32 scale into the fp16
+  weight, pad K tiles to **LD=72** LDS stride (measured bank-conflict sweet spot),
+  and split rows/M-tiles across blocks. `gate_up + down` drops **8.70 → 0.76
+  ms/layer** (**11.5×**, profile over 48 layers; `gate_up` alone sits at its
+  weight-traffic floor), which also collapses the rank skew the MoE AllReduce
+  barrier was absorbing: `ar_moe` goes **3.2–4.5 → 0.64 ms/layer** (`flag+sum` spin
+  wait 2.777 ms mean → 0.101 ms). `snv_ar_sum` now takes the local partial pointer
+  directly and skips the self rank, and `ar_chunk` drops the self D2D copy.
+  Prefill A/B vs 0.3.2 (interleaved, n=3/arm/length): **3.83×** at 4K (12.11 →
+  3.25 s TTFT), **3.44×** at 16K (47.69 → 14.03 s), **2.40×** at 64K (224.23 →
+  93.61 s). Control arm (`SONIVA_PREFILL_OPT=0`, 16K) is 1.0005× base, so the delta
+  is the kernel path. First token identical at all three lengths.
+- **Fused causal prefill attention (`snv_attn_flash_c`, `SONIVA_FLASH_PREFILL`).**
+  Prefill attention materialised `S` (f32) and `P` (bf16) in global memory through
+  three kernels (`scores → softmax → pv`) whose traffic grew O(n²); after 0.4.0's
+  MoE win that quadratic was **50.9 s of the 93.41 s** 64K prefill. A single
+  online-softmax kernel over 64-position K/V tiles keeps Q in LDS, streams K/V,
+  holds the running max/denominator/scaled accumulator in f32 (rescaled only when a
+  row max advances), and writes the epilogue `acc/l · sigmoid(gate)` → bf16. Blocks
+  past the causal edge are skipped and partial tail tiles are zero-padded in LDS.
+  Result: 64K TTFT **93.61 → 55.3 s** (1.76× vs Sprint B; **4.05× vs v0.3.2**),
+  128K TTFT **299.0 → 123.9 s** (2.41×), 16K TTFT 13.94 → 12.62 s (1.11×), and the
+  quadratic term shrinks 7.3× (`T(n) = 0.731 ms·n + 1.62e-9 s·n²`). Standalone
+  kernel A/B (identical inputs, C=256, kvlen 64K): 10.51 → 3.55 ms (2.96×, 9.8 →
+  29.0 TFLOPS); fused vs legacy relL2 0.0022–0.0032, max abs diff ≤ 1 bf16 ulp.
+  `SONIVA_FLASH_PREFILL=0` restores the legacy three-kernel path (control arm =
+  base, 1.003× at 16K / 1.005× at 64K). Decode is flat: greedy round p50 1.0003×,
+  sampled 0.984×, sampled-code 0.978× (tok/s ratios 1.017 / 0.995 / 1.022, CIs
+  include 1.0).
+- **Memory and telemetry.** With fused prefill attention the library allocates
+  neither the resident S/P score buffer (**−151 MB/rank** static) nor the transient
+  one (**−2 GiB/rank** at 256K); `score_ensure`/`score_release` become no-ops on
+  that path. Measured peak VRAM drops 0.76 GB at 64K and 1.36 GB at 128K. `/health`
+  gains `vram.flash_prefill` and reports `vram.score_cache_tokens: 0` on the fused
+  path; admission's transient-score-bytes estimate is 0 there too, so the VRAM
+  floor and reservation accounting no longer bill score scratch.
+- **Tests:** `tests/test_flash_prefill.py` adds 8 structural / gating / ABI tests
+  and `tests/test_sprint_b.py` adds 7 → **221/221** on the reference node
+  (206 + 7 + 8). Guarded build: library md5 `a03e3b0c…` (sha256 `981c51d0…`,
+  1 177 624 B), +4096 B code-BO guard, 29 `soniva_*` exports unchanged, locked
+  engine source `14538a1d…` untouched.
+- Version strings, `pyproject.toml` and the FastAPI app report `0.4.0`.
 
 ### What changed in 0.3.2
 
@@ -444,7 +497,7 @@ Two things to know:
 
 ```bash
 # build the image (compiles libsoniva_infer.so for gfx1201; no GPU needed to build)
-docker build -t soniva-infer:0.3.2 .
+docker build -t soniva-infer:0.4.0 .
 
 # run — mount the checkpoint at /models and pass through the GPUs.
 # Device passthrough only: never use --privileged (it grants the container the
@@ -455,7 +508,7 @@ docker run --rm -it \
   -e SONIVA_API_KEY="${SONIVA_API_KEY:-}" \
   -p 127.0.0.1:8000:8000 \
   -v /path/to/Qwen3.8-Flash-Next-FP8-W4G32-RDNA4:/models \
-  soniva-infer:0.3.2
+  soniva-infer:0.4.0
 ```
 
 The container binds `0.0.0.0` internally (so `-p` can reach it); the publish
@@ -600,7 +653,7 @@ Non-streaming: drop `"stream": true` and read `choices[0].message.content`.
   runtime venv: pip/setuptools are upgraded at build time and `tokenizers` is
   installed without its unused `huggingface-hub` dependency (whose `filelock`
   pin has advisories with no Python-3.10 fix). Re-run it with
-  `docker run --rm --entrypoint bash soniva-infer:0.3.2 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
+  `docker run --rm --entrypoint bash soniva-infer:0.4.0 -c "python3 -m venv /tmp/a && /tmp/a/bin/pip install -q pip-audit && /tmp/a/bin/pip-audit --path /opt/venv/lib/python3.10/site-packages"`.
 - **Residual risk.** The image runs as root inside the container (ROCm device
   access), and there is no per-request rate limit or request-size cap. Treat it
   as a single-tenant server behind a proxy.
@@ -800,6 +853,46 @@ v0.1 failure mode. Measured: 8 in-flight requests cancelled, process exit in
 **7.0 s**, VRAM back to 59 MB/card 3 s later.
 
 ## Verification status
+
+**v0.4.0 (2026-12-18):** library md5 `a03e3b0c…` (sha256 `981c51d0…`,
+1 177 624 B; generated source `a7e09817…`, locked engine source `14538a1d…`
+untouched). Guarded build PASS: +4096 B code-BO guard (text 401 808 → 405 904 B),
+round-trip code object == padded `.bin`, 351 dynsyms / 29 `soniva_*` unchanged;
+disassembly 127 functions / 71 664 instructions, 0 unknown/invalid, 111/111 barrier
+pairs, 0 boundary / 0 scope-op violations, dry-run spec 35/35; scratch-VRAM dry run
+35/35, 0 fails (fused kernel grid (1,6,1) 0.262 ms). **221/221 tests** on the
+reference node (213 existing + 8 in `tests/test_flash_prefill.py`). Kernel-level A/B
+(identical inputs): fused vs legacy relL2 0.0022–0.0032, max abs diff ≤ 1 bf16 ulp;
+C=256, kvlen 65 536: 10.510 → 3.554 ms (2.96×, 9.8 → 29.0 TFLOPS).
+Prefill A/B vs the 0.3.2 library (interleaved b1,c1,b2,c2,b3,c3, n=3/arm/length,
+same tree): 16 384 → 13 863 → 12 519 ms (0.903, 95% CI [0.900, 0.921]); 65 536 →
+97 216 → 55 276 ms (0.569 [0.567, 0.592], **1.76×**; **4.05×** vs 0.3.2 where the
+same length took 224.2 s); 131 072 → 298 667 ms (n=2; one baseline arm hit the
+300 s client timeout at 300.0 s, the two surviving arms 298.6/298.8 s) → 123 904 ms
+(0.415 [0.415, 0.415], **2.41×**). Control arm (candidate build,
+`SONIVA_FLASH_PREFILL=0`) = base: 1.003× at 16K, 1.005× at 64K. Peak VRAM −0.76 GB
+at 64K, −1.36 GB at 128K (S/P score buffers no longer allocated). Decode flat:
+greedy round p50 1.0003 [0.998, 1.002], sampled 0.984 [0.980, 0.985],
+sampled-code 0.978 [0.975, 0.980]; tok/s ratios 1.017 / 0.995 / 1.022. Correctness:
+first token equal at 4096/16384/65536/4100/16001; 16/16 greedy prefix at 16K, 4100,
+64K; 7/16 at 4096 and 16001 (documented near-tie class); repeat greedy ×3 identical;
+multi-turn turn-2 ids identical, `cache_hit_tokens 4104`, delta 128; cancel clean
+0.25 s. Live deploy on the reference node: `/health` HTTP 200 after ~130 s,
+`init_s 120.2`, `NRestarts=0`, `errored=0`, OpenAPI `info.version` **`0.4.0`**,
+`vram.flash_prefill: true`, `vram.score_cache_tokens: 0`,
+`vram.floor_bytes: 1073741824`; rollback `.rollback-070eadf6` written
+(`070eadf6…`, md5 verified) and `.rollback-fca133e9`, `.rollback-1305c71e`,
+`.rollback-11924f70`, `.rollback-b7dd4b7b` intact. Live smoke: **16K** cold greedy
+wall 12.66 s, prefill 12 587.6 ms (196.7 ms/chunk), TTFT 12.62 s, first
+`[4528, 5979]`; **64K** cold greedy wall 55.10 s, prefill 54 856.9 ms
+(214.3 ms/chunk), TTFT 55.08 s, first `[440, 279]` (live prompt is token-slice
+repeated, the probe's text re-encode gave `50509`); **multi-turn** turn 2
+`cache_hit_tokens 4104`, delta 128, `reused_slot=True`, TTFT 335.5 ms, wall 0.425 s;
+**disconnect-cancel** 13K prompt: 225 W mid-prefill → 48 W idle in 0.31 s, `/health`
+clean in 0.2 s, `cancelled 1`, `errored 0`. Final health: `served 5 / cancelled 1 /
+rejected 0 / refused 0 / errored 0`, `kv_pool.tokens 172032`, `NRestarts 0`.
+Ledger: internal lab repo, experiment `2026-12-18-soniva-infer-flash-prefill`
+(evidence `raw/v040_node_{health,openapi,tests}`, `raw/live_smoke_v040.json`).
 
 **v0.3.2 (2026-12-17):** library md5 `fca133e9…` (sha256 `5036c24e…`,
 1 137 576 B; generated source `ad8a535e…`, locked engine source `14538a1d…`

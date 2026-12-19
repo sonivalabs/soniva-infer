@@ -235,6 +235,8 @@ static void **make_recv_array(void *scratch_slot) {
 #define K_BUCKET "_ZN3snv14snv_moe_bucketEPKiiPiS2_S2_S2_"
 #define K_GATE_UP "_ZN3snv13snv_gate_up_mEPK15HIP_vector_typeIjLj4EEPK14__hip_bfloat16S6_PS4_PKiS9_S9_PKfi"
 #define K_DOWN "_ZN3snv10snv_down_mEPK15HIP_vector_typeIjLj4EEPK14__hip_bfloat16S6_PfPKiS9_S9_PKf"
+#define K_GATE_UP_WMMA "_ZN3snv16snv_gate_up_wmmaEPK15HIP_vector_typeIjLj4EEPK14__hip_bfloat16S6_PS4_PKiS9_S9_PKfi"
+#define K_DOWN_WMMA "_ZN3snv13snv_down_wmmaEPK15HIP_vector_typeIjLj4EEPK14__hip_bfloat16S6_PfPKiS9_S9_PKf"
 #define K_AR_SUM_C "_ZN3snv12snv_ar_sum_cEPKfP14__hip_bfloat16i"
 #define K_SH_GATE "_ZN3snv17snv_shared_gate_cEPK14__hip_bfloat16S2_Pfi"
 #define K_SH_GLU "_ZN3snv16snv_shared_glu_cEPK14__hip_bfloat16PS0_i"
@@ -244,12 +246,13 @@ static void **make_recv_array(void *scratch_slot) {
 #define K_ATTN_SCORES "_ZN3snv17snv_attn_scores_cEPK14__hip_bfloat16S2_Pfiiii"
 #define K_ATTN_SOFTMAX "_ZN3snv18snv_attn_softmax_cEPKfP14__hip_bfloat16iiii"
 #define K_ATTN_PV "_ZN3snv13snv_attn_pv_cEPK14__hip_bfloat16S2_S2_PS0_iiii"
+#define K_ATTN_FLASH "_ZN3snv16snv_attn_flash_cEPK14__hip_bfloat16S2_S2_PS0_iii"
 #define K_GATED_RMSNORM "_ZN3snv19snv_gated_rmsnorm_cEPKfPK14__hip_bfloat16S4_PS2_iii"
 #define K_LIN_ATTN "_ZN3snv19snv_lin_attn_ring_cILi8ELi2EEEvPfP14__hip_bfloat16PKS2_S5_PKtS7_S7_PKfS9_S1_iiiii"
 #define K_PLE_DEQUANT "_ZN3snv17snv_ple_dequant_cEPKhP14__hip_bfloat16i"
 #define K_PLE_GATE "_ZN3snv14snv_ple_gate_cEPK14__hip_bfloat16S2_S2_PfPS0_i"
 #define K_AR_FLAG "_ZN3snv11snv_ar_flagEPKPiii"
-#define K_AR_SUM "_ZN3snv10snv_ar_sumEP14__hip_bfloat16PKP15HIP_vector_typeIfLj4EEPKPiiiiiS7_"
+#define K_AR_SUM "_ZN3snv10snv_ar_sumEP14__hip_bfloat16PK15HIP_vector_typeIfLj4EEPKPS3_PKPiiiiiS9_"
 #define K_KV_QUANT "_ZN3snv14snv_kv_quant_cEPKtPhPfi"
 #define K_KV_DEQUANT "_ZN3snv16snv_kv_dequant_cEPKhPKfPti"
 
@@ -393,6 +396,32 @@ static void run_all(Runner &R, const char *only) {
       a.ptr(items); a.ptr(lrw); a.i32(C);
       R.run(K_GATE_UP, dim3(128), dim3(256), 0, a);
     }
+    if (want(K_GATE_UP_WMMA)) {
+      scratch_reset();
+      off = scratch_alloc(129 * 4);
+      num = scratch_alloc(128 * 4);
+      items = scratch_alloc((size_t)C * TOPK * 4);
+      {
+        void *lids = scratch_alloc((size_t)C * TOPK * 4);
+        void *cnt = scratch_alloc(128 * 4);
+        hipFunction_t fn = nullptr;
+        HI(hipModuleGetFunction(&fn, R.mod, K_BUCKET));
+        Args ba; ba.ptr(lids); ba.i32(C); ba.ptr(cnt); ba.ptr(num); ba.ptr(off); ba.ptr(items);
+        if (launch_timed(fn, dim3(1), dim3(1), 0, ba.p, "bucket(setup)", nullptr) != L_OK) {
+          printf("SETUP-FAIL bucket\n");
+          ++R.fails;
+          return;
+        }
+      }
+      void *qw_gu = scratch_alloc((size_t)NGU * (HID / 32) * 16);   // e = 0 only
+      void *sc_gu = scratch_alloc((size_t)NGU * (HID / 32) * 2);
+      void *x = scratch_alloc((size_t)C * HID * 2);
+      void *h = scratch_alloc((size_t)C * TOPK * MI * 2);
+      void *lrw = scratch_alloc((size_t)C * TOPK * 4);
+      Args a; a.ptr(qw_gu); a.ptr(sc_gu); a.ptr(x); a.ptr(h); a.ptr(off); a.ptr(num);
+      a.ptr(items); a.ptr(lrw); a.i32(C);
+      R.run(K_GATE_UP_WMMA, dim3(128, MI / 64, 4), dim3(128), 0, a);
+    }
     if (want(K_DOWN)) {
       scratch_reset();
       off = scratch_alloc(129 * 4);
@@ -418,6 +447,33 @@ static void run_all(Runner &R, const char *only) {
       Args a; a.ptr(qw_down); a.ptr(sc_down); a.ptr(h); a.ptr(y); a.ptr(off); a.ptr(num);
       a.ptr(items); a.ptr(lrw);
       R.run(K_DOWN, dim3(128), dim3(256), 0, a);
+      // Sprint B WMMA down kernel (same zeroed bucket state: e=0, m=TOPK=10)
+    }
+    if (want(K_DOWN_WMMA)) {
+      scratch_reset();
+      off = scratch_alloc(129 * 4);
+      num = scratch_alloc(128 * 4);
+      items = scratch_alloc((size_t)C * TOPK * 4);
+      {
+        void *lids = scratch_alloc((size_t)C * TOPK * 4);
+        void *cnt = scratch_alloc(128 * 4);
+        hipFunction_t fn = nullptr;
+        HI(hipModuleGetFunction(&fn, R.mod, K_BUCKET));
+        Args ba; ba.ptr(lids); ba.i32(C); ba.ptr(cnt); ba.ptr(num); ba.ptr(off); ba.ptr(items);
+        if (launch_timed(fn, dim3(1), dim3(1), 0, ba.p, "bucket(setup)", nullptr) != L_OK) {
+          printf("SETUP-FAIL bucket\n");
+          ++R.fails;
+          return;
+        }
+      }
+      void *qw_down = scratch_alloc((size_t)HID * (MI / 32) * 16);
+      void *sc_down = scratch_alloc((size_t)HID * (MI / 32) * 2);
+      void *h = scratch_alloc((size_t)C * TOPK * MI * 2);
+      void *y = scratch_alloc((size_t)HID * 4);
+      void *lrw = scratch_alloc((size_t)C * TOPK * 4);
+      Args a; a.ptr(qw_down); a.ptr(sc_down); a.ptr(h); a.ptr(y); a.ptr(off); a.ptr(num);
+      a.ptr(items); a.ptr(lrw);
+      R.run(K_DOWN_WMMA, dim3(128, HID / 64, 4), dim3(128), 0, a);
     }
   }
   if (want(K_AR_SUM_C)) {
@@ -493,6 +549,18 @@ static void run_all(Runner &R, const char *only) {
     Args a; a.ptr(P); a.ptr(vc); a.ptr(q); a.ptr(out); a.i32(1); a.i32(ctx); a.i32(ctx); a.i32(0);
     R.run(K_ATTN_PV, dim3(1, NQ_L, 4), dim3(512), 0, a);
   }
+  if (want(K_ATTN_FLASH)) {
+    // C = 16 rows, base 0, kvlen 16: warp 0 takes the full 16-position block
+    // (global K/V loads), warps 1..3 skip (start >= kv_end), PV kf=0 full.
+    scratch_reset();
+    const int C = 16;
+    void *q = scratch_alloc((size_t)C * FA_K * 2);
+    void *kc = scratch_alloc((size_t)C * HD * 2);
+    void *vc = scratch_alloc((size_t)C * HD * 2);
+    void *out = scratch_alloc((size_t)C * HDK * 2);
+    Args a; a.ptr(q); a.ptr(kc); a.ptr(vc); a.ptr(out); a.i32(C); a.i32(0); a.i32(C);
+    R.run(K_ATTN_FLASH, dim3(1, NQ_L), dim3(128), 0, a);
+  }
   if (want(K_GATED_RMSNORM)) {
     scratch_reset();
     void *x = scratch_alloc((size_t)NV_L * DV * 4);
@@ -552,12 +620,13 @@ static void run_all(Runner &R, const char *only) {
     scratch_reset();
     const int nvec = 32;
     void *bf = scratch_alloc((size_t)4 * nvec * 2);
+    void *self = scratch_alloc((size_t)nvec * 16);
     void *slot = scratch_alloc((size_t)TP * nvec * 16);
     void **rp = make_recv_array(slot);
     void *flags = scratch_alloc(4 * TP * 4);
     int **fp = make_flag_array(flags);   // peer_flag[rank][p], rank=0 -> 4 ints
     void *go = scratch_alloc(4);
-    Args a; a.ptr(bf); a.ptr(rp); a.ptr(fp); a.i32(nvec); a.i32(0); a.i32(0); a.i32(0); a.ptr(go);
+    Args a; a.ptr(bf); a.ptr(self); a.ptr(rp); a.ptr(fp); a.i32(nvec); a.i32(0); a.i32(0); a.i32(0); a.ptr(go);
     R.run(K_AR_SUM, dim3(64), dim3(256), 0, a);
     HI(hipFree(fp));
     HI(hipFree(rp));

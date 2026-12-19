@@ -7,7 +7,7 @@ host-RAM state swap), bounded admission, drain-on-SIGTERM.
 import logging
 import os
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 
 
 def _configure_logging() -> None:

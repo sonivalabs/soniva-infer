@@ -97,6 +97,14 @@ static int g_snv_epoch = 0;
 static bool g_snvdbg = false;
 static std::string g_snvdmp;
 static bool g_snvtime = false;
+// Sprint B escape hatch: SONIVA_PREFILL_OPT=0 restores the legacy MoE expert
+// kernels (snv_gate_up_m / snv_down_m) for A/B without rebuilding.
+static bool g_prefill_opt = true;
+// Backlog #3: fused causal prefill attention (snv_attn_flash_c) replaces the
+// S/P global-memory path for the 12 full-attention layers.  SONIVA_FLASH_PREFILL=0
+// restores the legacy scores/softmax/pv kernels (and the static + transient
+// S/P score buffers they need) for A/B without rebuilding.
+static bool g_flash_prefill = true;
 static double g_tlast = 0.0;
 static std::map<std::string, double> g_tprof;
 

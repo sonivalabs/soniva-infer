@@ -165,8 +165,18 @@ def _score_cache_tokens(ctx: int) -> int:
     return max(8192, min(int(ctx), tok))
 
 
+# Backlog #3: with fused prefill attention (the default) the library allocates
+# neither the resident S/P buffer nor a transient one: S and P stay in LDS and
+# registers.  SONIVA_FLASH_PREFILL=0 is the legacy S/P path (and the geometry
+# above).  Mirror the engine's env flag so admission bills the active path.
+def _flash_prefill_enabled() -> bool:
+    return os.environ.get("SONIVA_FLASH_PREFILL", "1") != "0"
+
+
 def _est_transient_score_bytes(prompt_tokens: int, ctx: int) -> int:
     """Per-rank transient S/P allocation above the resident cap for this prompt."""
+    if _flash_prefill_enabled():
+        return 0
     need = ((max(1, int(prompt_tokens)) + _SNV_CMAX - 1) // _SNV_CMAX) * _SNV_CMAX
     return max(0, need - _score_cache_tokens(ctx)) * _SCORE_BYTES_PER_TOKEN_PER_RANK
 
@@ -1986,7 +1996,7 @@ async def lifespan(app: FastAPI):
             log.info("engine closed in %.1fs", time.perf_counter() - t0)
 
 
-app = FastAPI(title="soniva-infer", version="0.3.2", lifespan=lifespan)
+app = FastAPI(title="soniva-infer", version="0.4.0", lifespan=lifespan)
 
 
 @app.exception_handler(AdmissionRefused)
@@ -2123,8 +2133,11 @@ async def health() -> dict:
         "vram": {
             "free_bytes": _free_vram_bytes(),
             "floor_bytes": VRAM_FLOOR_BYTES,
+            "flash_prefill": _flash_prefill_enabled(),
             "score_cache_tokens": (
-                _score_cache_tokens(eng.ctx) if eng else _SCORE_CACHE_DEFAULT
+                0 if _flash_prefill_enabled() else (
+                    _score_cache_tokens(eng.ctx) if eng else _SCORE_CACHE_DEFAULT
+                )
             ),
         },
         "kv_pool": eng.pool_stats() if eng else None,

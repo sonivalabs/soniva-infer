@@ -115,6 +115,8 @@
   g_snvdbg = getenv("SNVDBG") != nullptr;
   if (const char *dd2 = getenv("SNVDMP")) g_snvdmp = dd2;
   g_snvtime = getenv("SNVTIME") != nullptr;
+  g_prefill_opt = !(getenv("SONIVA_PREFILL_OPT") && !strcmp(getenv("SONIVA_PREFILL_OPT"), "0"));
+  g_flash_prefill = !(getenv("SONIVA_FLASH_PREFILL") && !strcmp(getenv("SONIVA_FLASH_PREFILL"), "0"));
   chunk_alloc();
 
   // Score/P buffer: one static allocation sized for the common prompt range
@@ -128,16 +130,28 @@
   int SCORE_TOK = 16384;
   if (const char *e = getenv("SONIVA_SCORE_CACHE_TOKENS")) SCORE_TOK = atoi(e);
   SCORE_TOK = std::max(8192, std::min(ctx, SCORE_TOK));
-  for (int d = 0; d < TP; ++d) {
-    HIP_CHECK(hipSetDevice(d));
-    cb[d].S = (float *)dev_alloc((size_t)NQ_L * CPMAX * SCORE_TOK * 4);
-    cb[d].P = (__hip_bfloat16 *)dev_alloc((size_t)NQ_L * CPMAX * SCORE_TOK * 2);
-    cb[d].slen = SCORE_TOK;
-    cb[d].S_cur = cb[d].S; cb[d].P_cur = cb[d].P; cb[d].slen_cur = SCORE_TOK;
+  if (g_flash_prefill) {
+    // Backlog #3: fused prefill attention keeps S and P on-chip (LDS +
+    // registers), so neither the resident 151 MB/rank S/P buffer nor the
+    // transient 2.2 GiB/rank one at 256K is allocated.  SONIVA_FLASH_PREFILL=0
+    // restores the legacy path and its buffers.
+    for (int d = 0; d < TP; ++d) {
+      cb[d].S = nullptr; cb[d].P = nullptr; cb[d].slen = 0;
+      cb[d].S_cur = nullptr; cb[d].P_cur = nullptr; cb[d].slen_cur = 0;
+    }
+    fprintf(stderr, "score buffers: none (fused prefill attention; 0 B/rank)\n");
+  } else {
+    for (int d = 0; d < TP; ++d) {
+      HIP_CHECK(hipSetDevice(d));
+      cb[d].S = (float *)dev_alloc((size_t)NQ_L * CPMAX * SCORE_TOK * 4);
+      cb[d].P = (__hip_bfloat16 *)dev_alloc((size_t)NQ_L * CPMAX * SCORE_TOK * 2);
+      cb[d].slen = SCORE_TOK;
+      cb[d].S_cur = cb[d].S; cb[d].P_cur = cb[d].P; cb[d].slen_cur = SCORE_TOK;
+    }
+    HIP_CHECK(hipSetDevice(0));
+    fprintf(stderr, "score buffers: %d tokens/rank (%.0f MB/rank); above that, transient\n",
+            SCORE_TOK, (double)SCORE_TOK * NQ_L * CPMAX * 6.0 / 1e6);
   }
-  HIP_CHECK(hipSetDevice(0));
-  fprintf(stderr, "score buffers: %d tokens/rank (%.0f MB/rank); above that, transient\n",
-          SCORE_TOK, (double)SCORE_TOK * NQ_L * CPMAX * 6.0 / 1e6);
 
   // split-K choice: fill the 64 CU on small-N shapes, 1 otherwise
   auto pick_sk = [](int Np, int K) {
@@ -175,7 +189,13 @@
     else
       snv::snv_gemm_reduce_c<false><<<(N * chunk_C + 255) / 256, 256, 0, st>>>(b.part, nullptr, N, chunk_C, CPMAX, sk, Y, nullptr);
   };
-  // chunk AllReduce of an f32 [C][HID] tensor -> bf16
+  // chunk AllReduce of an f32 [C][HID] tensor -> bf16 (Stage 2: the self D2D
+  // copy is dropped — the sum kernel reads the local partial straight from `in`
+  // — and the three peer copies stay on the compute stream. NOTE: issuing the
+  // peer copies on per-destination streams with reused events was measured in
+  // the engine at 4K (lab/experiments/2026-12-18-soniva-infer-sprint-b): copies
+  // 0.57->0.41 ms but flag+sum 0.05->0.67 ms, net 0.62->1.08 ms/AR, so the
+  // single-stream ordering is kept.)
   auto ar_chunk = [&](int d, const float *in, __hip_bfloat16 *out, int epoch) {
     ChunkBuf &b = cb[d];
     const int nvec = chunk_C * HID / 4;
@@ -191,14 +211,16 @@
       HIP_CHECK(hipEventCreate(&e2));
       HIP_CHECK(hipEventRecord(e0, st));
     }
+    const size_t cbytes = (size_t)nvec * 16;
     for (int p = 0; p < TP; ++p) {
+      if (p == d) continue;
       float4 *dst = cb[p].ar_recv + (size_t)q * stride + (size_t)d * nvec;
-      if (p == d) HIP_CHECK(hipMemcpyAsync(dst, in, (size_t)nvec * 16, hipMemcpyDeviceToDevice, st));
-      else HIP_CHECK(hipMemcpyPeerAsync(dst, p, in, d, (size_t)nvec * 16, st));
+      HIP_CHECK(hipMemcpyPeerAsync(dst, p, in, d, cbytes, st));
     }
     if (arprof) HIP_CHECK(hipEventRecord(e1, st));
     snv::snv_ar_flag<<<1, 32, 0, st>>>(b.d_peer_flag, d, epoch);
-    snv::snv_ar_sum<<<64, 256, 0, st>>>(out, b.d_peer_recv, b.d_peer_flag, nvec, d, q, epoch, b.ar_ctr);
+    snv::snv_ar_sum<<<64, 256, 0, st>>>(out, reinterpret_cast<const float4 *>(in),
+                                        b.d_peer_recv, b.d_peer_flag, nvec, d, q, epoch, b.ar_ctr);
     if (arprof) {
       HIP_CHECK(hipEventRecord(e2, st));
       HIP_CHECK(hipEventSynchronize(e2));
@@ -298,10 +320,16 @@
       snv::snv_head_norm2_c<<<dim3(NQ_L + NKV_L, 1, C), 32, 0, st>>>(b.qg, lw.fa_qn, b.qk, lw.fa_kn, C, NQ_L);
       snv::snv_rope2_kv_c<<<dim3(3, 1, C), 128, 0, st>>>(b.qg, b.qk, kv_k[d][l], kv_v[d][l], b.vv, C, base, ctx);
       const int kvlen = base + C;
-      const int ntiles = (C + 63) / 64;
-      snv::snv_attn_scores_c<<<dim3(ntiles, NQ_L), 128, 0, st>>>(b.qg, kv_k[d][l], b.S_cur, C, kvlen, b.slen_cur, 0);
-      snv::snv_attn_softmax_c<<<dim3(1, NQ_L, C), 256, 0, st>>>(b.S_cur, b.P_cur, C, b.slen_cur, base, kvlen);
-      snv::snv_attn_pv_c<<<dim3(ntiles, NQ_L, 4), 512, 0, st>>>(b.P_cur, kv_v[d][l], b.qg, b.attn_bf, C, b.slen_cur, kvlen, 0);
+      if (g_flash_prefill) {
+        // Backlog #3: fused causal attention over K/V tiles (S/P stay on-chip).
+        snv::snv_attn_flash_c<<<dim3((C + 15) / 16, NQ_L), 128, 0, st>>>(
+            b.qg, kv_k[d][l], kv_v[d][l], b.attn_bf, C, base, kvlen);
+      } else {
+        const int ntiles = (C + 63) / 64;
+        snv::snv_attn_scores_c<<<dim3(ntiles, NQ_L), 128, 0, st>>>(b.qg, kv_k[d][l], b.S_cur, C, kvlen, b.slen_cur, 0);
+        snv::snv_attn_softmax_c<<<dim3(1, NQ_L, C), 256, 0, st>>>(b.S_cur, b.P_cur, C, b.slen_cur, base, kvlen);
+        snv::snv_attn_pv_c<<<dim3(ntiles, NQ_L, 4), 512, 0, st>>>(b.P_cur, kv_v[d][l], b.qg, b.attn_bf, C, b.slen_cur, kvlen, 0);
+      }
       gemm_fp8(d, lw.q_fa_o, HID, HDK, b.attn_bf, nullptr, b.attn_f32);
     DBG("attn");
     }
@@ -333,8 +361,15 @@
     T("topk_bucket");
     snv::snv_moe_bucket<<<1, 256, 0, st>>>(b.lids, C, b.cnt, b.num, b.off, b.items);
     T("gate_up");
-    snv::snv_gate_up_m<<<128, 256, 0, st>>>(lw.exp_gu, lw.exp_gu_sc, b.block, b.moe_h, b.off, b.num, b.items, b.lrw, C);
-    snv::snv_down_m<<<128, 256, 0, st>>>(lw.exp_down, lw.exp_down_sc, b.moe_h, b.moe_y, b.off, b.num, b.items, b.lrw);
+    if (g_prefill_opt) {
+      snv::snv_gate_up_wmma<<<dim3(128, MI / 64, 4), 128, 0, st>>>(
+          lw.exp_gu, lw.exp_gu_sc, b.block, b.moe_h, b.off, b.num, b.items, b.lrw, C);
+      snv::snv_down_wmma<<<dim3(128, HID / 64, 4), 128, 0, st>>>(
+          lw.exp_down, lw.exp_down_sc, b.moe_h, b.moe_y, b.off, b.num, b.items, b.lrw);
+    } else {
+      snv::snv_gate_up_m<<<128, 256, 0, st>>>(lw.exp_gu, lw.exp_gu_sc, b.block, b.moe_h, b.off, b.num, b.items, b.lrw, C);
+      snv::snv_down_m<<<128, 256, 0, st>>>(lw.exp_down, lw.exp_down_sc, b.moe_h, b.moe_y, b.off, b.num, b.items, b.lrw);
+    }
     T("down");
     ar_chunk(d, b.moe_y, b.moe_bf, epoch0 + 1);
     DUMPF((std::string("row0_L") + std::to_string(l) + "_lids").c_str(), b.lids, (size_t)C * TOPK * 4);
@@ -402,7 +437,7 @@
     int n = 0, base = 0, last = 0, slen = 0;
   };
   std::map<int, PrefillRun> g_runs;
-  int g_score_slen = SCORE_TOK;
+  int g_score_slen = g_flash_prefill ? 0 : SCORE_TOK;
   float *g_S_tmp[TP] = {nullptr, nullptr, nullptr, nullptr};
   __hip_bfloat16 *g_P_tmp[TP] = {nullptr, nullptr, nullptr, nullptr};
 
@@ -447,6 +482,7 @@
   const double AR_FAIL_SLOW_STEP_MS = 50.0;   // a normal round is 10-18 ms; an AR spin expiry adds ~0.5-0.8 s
 
   auto score_ensure = [&](int slen) {
+    if (g_flash_prefill) return;   // fused attention needs no S/P scratch
     if (slen <= g_score_slen) return;
     for (int d = 0; d < TP; ++d) {
       HIP_CHECK(hipSetDevice(d));
@@ -464,6 +500,7 @@
   };
 
   auto score_release = [&]() {
+    if (g_flash_prefill) return;   // fused attention needs no S/P scratch
     if (!g_runs.empty()) return;   // a suspended run still owns the transient buffer
     for (int d = 0; d < TP; ++d) {
       cb[d].S_cur = cb[d].S; cb[d].P_cur = cb[d].P; cb[d].slen_cur = SCORE_TOK;
@@ -487,7 +524,7 @@
     r.ids.assign(ids, ids + n);
     r.n = n; r.base = base0; r.last = 0;
     const int need = std::min(ctx, ((n + SNV_CMAX - 1) / SNV_CMAX) * SNV_CMAX);
-    r.slen = std::max(need, SCORE_TOK);
+    r.slen = g_flash_prefill ? 0 : std::max(need, SCORE_TOK);
     score_ensure(r.slen);
   };
 
@@ -511,6 +548,7 @@
       return SONIVA_E_INTERNAL;
     }
     for (int d = 0; d < TP; ++d) {
+      if (g_flash_prefill) break;   // no S/P scratch on the fused path
       if (cb[d].slen_cur < r.slen || cb[d].S_cur == nullptr || cb[d].P_cur == nullptr) {
         fprintf(stderr, "snv: S/P stride guard failed (run needs %d, live %d)\n", r.slen, cb[d].slen_cur);
         return SONIVA_E_INTERNAL;
